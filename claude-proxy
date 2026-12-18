@@ -121,10 +121,10 @@ module Config
   # The accounts from the environment are written in on the first save.
   def update
     settings = load
-    imported = File.file?(PATH) ? [] : settings["accounts"].reject { |a| a["type"] == "claude-code" }
+    imported = File.file?(PATH) ? [] : settings["accounts"].reject { |a| a["type"] == "claude-code" }.map { |a| a["name"] }
     yield settings
     save(validate(settings))
-    imported.each { |a| warn "Saved account #{a["name"]} from the environment into #{PATH}; its CLAUDE_CODE_OAUTH_TOKEN_#{a["name"]} or CLAUDE_PROXY_CONFIG_DIR_#{a["name"]} line is no longer read." }
+    imported.each { |n| warn "Saved account #{n} from the environment into #{PATH}; its CLAUDE_CODE_OAUTH_TOKEN_#{n} or CLAUDE_PROXY_CONFIG_DIR_#{n} line is no longer read." }
     settings
   end
 
@@ -175,6 +175,15 @@ module Config
     when "token" then { "CLAUDE_CODE_OAUTH_TOKEN" => account["token"] }
     when "login" then { "CLAUDE_CONFIG_DIR" => File.expand_path(account["dir"]), "CLAUDE_CODE_OAUTH_TOKEN" => nil }
     else {}
+    end
+  end
+
+  # Which login the account is, whatever it's called.
+  def identity(account)
+    case account["type"]
+    when "token" then "token:#{Digest::SHA256.hexdigest(account["token"].to_s)}"
+    when "login" then "login:#{File.expand_path(account["dir"].to_s)}"
+    else "claude-code"
     end
   end
 
@@ -274,7 +283,9 @@ module Accounts
   end
 
   # Whether a conversation already on this account should stay there.
-  def keep?(name, requested)
+  def keep?(session, requested)
+    @lock.synchronize { refresh } # a rename changes session.account
+    name = session.account
     freshen(only: name) unless requested
     @lock.synchronize do
       refresh
@@ -445,12 +456,22 @@ module Accounts
     @mtime = mtime
   end
 
+  # An account keeps its usage and its conversations when it's renamed: they
+  # follow its login, not its name.
   def apply(settings, mtime)
+    was = @accounts.to_h { |a| [ Config.identity(a), a["name"] ] }
+    renamed = settings["accounts"].to_h { |a| [ was[Config.identity(a)], a["name"] ] }.reject { |old, new| old.nil? || old == new }
+    @state = settings["accounts"].to_h { |a| [ a["name"], @state[was[Config.identity(a)]] || blank ] }
     @accounts = settings["accounts"]
     @strategy = settings["strategy"]
     @mode = settings["mode"]
     @mode = "auto" unless @mode == "auto" || find(@mode).then { |a| a && Config.enabled?(a) }
-    @state = @accounts.to_h { |a| [ a["name"], @state[a["name"]] || blank ] }
+    @last = renamed.fetch(@last, @last)
+    @active = renamed.fetch(@active, @active)
+    if renamed.any?
+      Sessions.rename(renamed)
+      renamed.each { |old, new| $stdout.puts "account #{old} is now #{new}" }
+    end
     @mtime = mtime
     $stdout.puts summary_unlocked if @loaded
     @loaded = true
@@ -539,6 +560,7 @@ module CLI
                                             add one by a token from `claude setup-token`
       claude-proxy accounts add NAME --claude-code
                                             add Claude Code's own login back
+      claude-proxy accounts rename NAME NEW give an account another name
       claude-proxy accounts remove NAME     forget an account (asks first; --yes skips)
       claude-proxy accounts disable NAME    keep it but send it nothing new
       claude-proxy accounts enable NAME     send it conversations again
@@ -580,6 +602,7 @@ module CLI
     when "enable", "disable" then toggle(sub == "enable", rest)
     when "cap" then cap(rest)
     when "order" then order(rest)
+    when "rename", "mv" then rename(rest)
     else fail!("Unknown accounts command #{sub}. `claude-proxy help` lists them.")
     end
   end
@@ -626,6 +649,7 @@ module CLI
     name ||= next_name(settings)
     fail!("Account #{name} already exists.") if settings["accounts"].any? { |a| a["name"] == name }
     fail!("Account names use letters, digits, '.', '-' or '_', at most 32.") unless name.match?(Config::NAME)
+    fail!("auto can't be an account name: `claude-proxy use auto` means the strategy.") if name == "auto"
 
     account = if claude_code
       fail!("Claude Code's own login is already account #{settings["accounts"].find { |a| a["type"] == "claude-code" }["name"]}.") if settings["accounts"].any? { |a| a["type"] == "claude-code" }
@@ -645,6 +669,8 @@ module CLI
   def login(name)
     need_claude!
     dir = File.join(Config::LOGINS_DIR, name)
+    used = Config.load["accounts"].filter_map { |a| File.expand_path(a["dir"]) if a["dir"] }
+    dir = "#{dir}-#{SecureRandom.hex(3)}" if used.include?(dir)
     fail!("#{dir} already exists. Remove it or pick another name.") if File.exist?(dir)
 
     FileUtils.mkdir_p(dir, mode: 0o700)
@@ -721,6 +747,24 @@ module CLI
       s["accounts"] = first + (s["accounts"] - first)
     end
     puts "Order: #{saved["accounts"].map { |a| a["name"] }.join(", ")}"
+  end
+
+  def rename(args)
+    fail!("Usage: claude-proxy accounts rename NAME NEW-NAME") unless args.size == 2
+
+    old, new = args
+    settings = Config.load
+    account!(settings, old)
+    return puts("Account #{old} is already called that.") if old == new
+    fail!("There's already an account #{new}.") if settings["accounts"].any? { |a| a["name"] == new }
+    fail!("Account names use letters, digits, '.', '-' or '_', at most 32.") unless new.match?(Config::NAME)
+    fail!("auto can't be an account name: `claude-proxy use auto` means the strategy.") if new == "auto"
+
+    Config.update do |s|
+      s["accounts"].find { |a| a["name"] == old }["name"] = new
+      s["mode"] = new if s["mode"] == old
+    end
+    puts "Account #{old} is now #{new}. It keeps its usage and conversations; use the new name in `use`, `accounts` commands and the x-claude-account header."
   end
 
   def use(args)
@@ -825,8 +869,8 @@ class Session
   # user turn, so that block is always this one and never the caller's text.
   END_OF_INPUT = { "type" => "text", "text" => "(End of input.)" }.freeze
 
-  attr_reader :id, :config, :pending, :account
-  attr_accessor :key, :touched_at, :result
+  attr_reader :id, :config, :pending
+  attr_accessor :key, :touched_at, :result, :account
 
   def initialize(config, account)
     @id = SecureRandom.uuid
@@ -999,6 +1043,11 @@ module Sessions
 
   def count
     @lock.synchronize { { sessions: @all.size, waiting: @parked.size } }
+  end
+
+  # Old account name => new, so conversations stay on a renamed account.
+  def rename(names)
+    @lock.synchronize { @all.each_value { |s| s.account = names[s.account] if names.key?(s.account) } }
   end
 
   def close_all
@@ -1235,7 +1284,7 @@ module ClaudeProxy
   def start(config, list, requested)
     if list.size > 1 && (session = Sessions.claim(Sessions.key(config, list[0...-1])))
       last = list.last
-      if !Accounts.keep?(session.account, requested)
+      if !Accounts.keep?(session, requested)
         nil # the conversation moves to another account, below
       elsif session.pending.any?
         results = Convert.blocks(last["content"]).select { |b| b["type"] == "tool_result" }.to_h { |b| [ b["tool_use_id"], b ] }

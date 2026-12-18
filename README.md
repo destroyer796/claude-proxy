@@ -65,8 +65,11 @@ claude-proxy accounts add              # log in another account in the browser
 claude-proxy accounts add work         # the same, with a name
 claude-proxy accounts add ci --token   # paste a token from `claude setup-token`
 claude-proxy accounts                  # list them, with usage when the proxy is running
+claude-proxy accounts rename 2 ci      # give one another name
 claude-proxy accounts remove work
 ```
+
+An account added without a name gets the next free number. A renamed account keeps its usage, its place in the order, its cap, and the conversations already on it, and if it was pinned with `use`, the pin follows it. Only commands and the `x-claude-account` header need the new name.
 
 Each browser login gets its own Claude Code config folder under `~/.config/claude-proxy/accounts/`. Removing an account logs that folder out and deletes it. A token from `claude setup-token` stays valid until you revoke it in your Claude account settings.
 
