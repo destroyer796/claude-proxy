@@ -1,0 +1,1549 @@
+#!/usr/bin/env ruby
+# claude-chat: a coding agent in your terminal, answered through claude-proxy.
+# Claude reads, searches and edits files and runs commands here, asking
+# before it changes anything. Type /help inside for commands and keys.
+#
+#   ./claude-chat                   start in this directory
+#   ./claude-chat -m sonnet         pick a model (opus, sonnet, haiku, fable or a full id)
+#   ./claude-chat -c                continue the last conversation in this directory
+#   ./claude-chat -r                pick an earlier conversation to resume
+#   ./claude-chat -p "prompt"       run one prompt, print the answer, exit
+#   ./claude-chat --mode MODE       start in default, accept-edits, plan or bypass mode
+#
+# Environment: CLAUDE_PROXY_URL (default http://127.0.0.1:8789),
+# CLAUDE_PROXY_PASSWORD, CLAUDE_CHAT_MODEL.
+require "fileutils"
+require "io/console"
+require "json"
+require "net/http"
+require "reline"
+require "securerandom"
+require "shellwords"
+require "tempfile"
+require "time"
+require "uri"
+
+BASE = URI(ENV.fetch("CLAUDE_PROXY_URL", "http://127.0.0.1:8789"))
+PASSWORD = ENV["CLAUDE_PROXY_PASSWORD"].to_s
+ALIASES = { "opus" => "claude-opus-5-5", "sonnet" => "claude-sonnet-5-5", "haiku" => "claude-haiku-5-5", "fable" => "claude-fable-5-2" }.freeze
+EFFORTS = %w[low medium high xhigh max].freeze
+MODES = %w[default accept-edits plan bypass].freeze
+STATE_DIR = File.join(ENV.fetch("XDG_STATE_HOME", File.expand_path("~/.local/state")), "claude-chat")
+HISTORY_FILE = File.join(STATE_DIR, "history")
+SESSIONS_DIR = File.join(STATE_DIR, "sessions")
+MAX_TOOL_OUTPUT = 30_000
+SERVER_TOOLS = [ { type: "web_search_20250305", name: "web_search" }, { type: "web_fetch_20250910", name: "web_fetch" } ].freeze
+INTERACTIVE = $stdin.tty? && $stdout.tty?
+
+class ApiError < StandardError; end
+
+# Ends the agent's turn and hands control back to the user.
+class StopTurn < StandardError; end
+
+# ---------------------------------------------------------------- terminal UI
+
+module UI
+  module_function
+
+  COLOR = $stdout.tty? && ENV["NO_COLOR"].to_s.empty?
+  def c(code, t) = COLOR ? "\e[#{code}m#{t}\e[0m" : t.to_s
+  def dim(t) = c("2", t)
+  def italic(t) = c("2;3", t)
+  def bold(t) = c("1", t)
+  def accent(t) = c("38;5;173", t)
+  def red(t) = c("31", t)
+  def green(t) = c("32", t)
+  def yellow(t) = c("33", t)
+  def blue(t) = c("38;5;111", t)
+  def code(t) = c("38;5;179", t)
+  def added(t) = c("38;5;114", t)
+  def removed(t) = c("38;5;174", t)
+  def strip(t) = t.to_s.gsub(/\e\[[0-9;?]*[A-Za-z]/, "")
+
+  def width
+    w = IO.console&.winsize&.last.to_i
+    w.positive? ? w.clamp(40, 160) : 100
+  rescue StandardError
+    100
+  end
+
+  # Word-wraps a styled line to the terminal, measuring only visible text.
+  def wrap(line, indent)
+    max = width - indent.size - 1
+    return [ line ] if strip(line).size <= max
+
+    out = []
+    cur = +""
+    line.split(/(?<= )/).each do |word|
+      if strip(cur).size + strip(word).size > max && !cur.strip.empty?
+        out << cur.rstrip
+        cur = +""
+      end
+      cur << word
+    end
+    out << cur.rstrip unless cur.strip.empty?
+    out
+  end
+
+  # The "⏺ Name(args)" line Claude Code users know.
+  def tool_line(name, arg, color: :accent)
+    dot = send(color, "⏺")
+    puts "#{dot} #{bold(name)}#{arg.to_s.empty? ? "" : "(#{arg})"}"
+  end
+
+  # Result lines under a tool call: "  ⎿  first", then indented.
+  def result(lines)
+    Array(lines).each_with_index { |l, i| puts "#{i.zero? ? "  ⎿  " : "     "}#{l}" }
+  end
+
+  def preview(text, max = 6)
+    lines = text.to_s.rstrip.lines.map(&:chomp)
+    return [ dim("(no output)") ] if lines.empty?
+
+    shown = lines.first(max).map { |l| dim(l[0, width - 8]) }
+    shown << dim("… +#{lines.size - max} lines") if lines.size > max
+    shown
+  end
+
+  # A coloured unified diff of two texts, or nil when they are the same.
+  def diff(old_text, new_text, max = 60)
+    a = Tempfile.new("old")
+    b = Tempfile.new("new")
+    a.write(old_text)
+    b.write(new_text)
+    a.close
+    b.close
+    out = IO.popen([ "diff", "-U", "2", a.path, b.path ], err: File::NULL, &:read).to_s
+    return nil if out.empty?
+
+    lines = out.lines.drop(2).map(&:chomp).map do |l|
+      case l[0]
+      when "@" then dim(l)
+      when "+" then added(l)
+      when "-" then removed(l)
+      else dim(l)
+      end
+    end
+    lines.size > max ? lines.first(max) + [ dim("… +#{lines.size - max} lines") ] : lines
+  ensure
+    a&.unlink
+    b&.unlink
+  end
+
+  def diff_counts(old_text, new_text)
+    out = IO.popen([ "diff", "-U", "0", "-", "/dev/stdin" ], "r+", err: File::NULL) { nil } && nil
+    Tempfile.create("o") do |a|
+      a.write(old_text)
+      a.flush
+      out = IO.popen([ "diff", "-U", "0", a.path, "-" ], "r+", err: File::NULL) { |io| io.write(new_text); io.close_write; io.read }.to_s
+    end
+    lines = out.to_s.lines.drop(2)
+    [ lines.count { |l| l.start_with?("+") }, lines.count { |l| l.start_with?("-") } ]
+  end
+
+  # A menu chosen with arrow keys and enter, or a number. Returns the index,
+  # or nil for esc / ctrl-c.
+  def choose(options)
+    return nil unless INTERACTIVE
+
+    sel = 0
+    draw = lambda do |first|
+      print "\e[#{options.size}A" unless first
+      options.each_with_index do |o, i|
+        mark = i == sel ? accent("❯") : " "
+        label = i == sel ? accent("#{i + 1}. #{o}") : "#{i + 1}. #{o}"
+        puts "\r\e[K #{mark} #{label}"
+      end
+    end
+    print "\e[?25l"
+    draw.(true)
+    loop do
+      key = read_key
+      case key
+      when :up then sel = (sel - 1) % options.size
+      when :down, :tab then sel = (sel + 1) % options.size
+      when :enter then return sel
+      when :esc, :ctrl_c then return nil
+      when /\A[1-9]\z/ then (return key.to_i - 1) if key.to_i <= options.size
+      end
+      draw.(false)
+    end
+  ensure
+    print "\e[?25h"
+  end
+
+  def read_key
+    ch = $stdin.getch
+    case ch
+    when "\r", "\n" then :enter
+    when "\t" then :tab
+    when "\u0003" then :ctrl_c
+    when "\e"
+      seq = IO.select([ $stdin ], nil, nil, 0.03) ? $stdin.read_nonblock(8, exception: false).to_s : ""
+      { "[A" => :up, "[B" => :down, "OA" => :up, "OB" => :down }.fetch(seq, seq.empty? ? :esc : :other)
+    else ch
+    end
+  end
+
+  # A bordered box around some lines, as permission prompts are shown.
+  def box(title, lines)
+    w = [ width - 2, 60 ].max
+    puts accent("╭#{"─" * (w - 2)}╮")
+    puts "#{accent("│")} #{bold(title)}"
+    lines.each { |l| puts "#{accent("│")} #{l}" }
+    puts accent("╰#{"─" * (w - 2)}╯")
+  end
+end
+
+class Spinner
+  FRAMES = %w[· ✢ ✳ ✶ ✻ ✽ ✻ ✶ ✳ ✢].freeze
+  VERBS = %w[Thinking Working Pondering Mulling Tinkering Figuring Brewing Untangling Weighing Sketching Puzzling Crunching].freeze
+
+  def initialize
+    @lock = Mutex.new
+  end
+
+  def start(label = nil)
+    return unless $stdout.tty?
+
+    @lock.synchronize do
+      return if @thread
+
+      label ||= "#{VERBS.sample}…"
+      started = @started ||= Time.now
+      @thread = Thread.new do
+        FRAMES.cycle do |f|
+          secs = (Time.now - started).round
+          print "\r#{UI.accent(f)} #{UI.accent(label)} #{UI.dim("(#{secs}s · esc to interrupt)")}\e[K"
+          sleep 0.12
+        end
+      end
+    end
+  end
+
+  def stop
+    @lock.synchronize do
+      return unless @thread
+
+      @thread.kill.join
+      @thread = nil
+      print "\r\e[K"
+    end
+  end
+
+  def reset
+    stop
+    @started = nil
+  end
+end
+SPINNER = Spinner.new
+
+# While the agent works, esc interrupts it, as ctrl-c does.
+module Esc
+  module_function
+
+  def watch
+    return yield if @active || !INTERACTIVE
+
+    @active = true
+    saved = IO.popen(%w[stty -g], in: $stdin, err: File::NULL, &:read).to_s.chomp
+    system("stty", "-icanon", "-echo", in: $stdin, err: File::NULL)
+    main = Thread.current
+    watcher = Thread.new do
+      loop do
+        next unless IO.select([ $stdin ], nil, nil, 0.1)
+
+        data = $stdin.read_nonblock(64, exception: false)
+        break if data.nil?
+        next unless data.is_a?(String) && (i = data.index("\e"))
+
+        data += $stdin.read_nonblock(8, exception: false).to_s if data.size == i + 1 && IO.select([ $stdin ], nil, nil, 0.03)
+        next if [ "[", "O" ].include?(data[i + 1])
+
+        main.raise(Interrupt)
+        break
+      end
+    end
+    yield
+  ensure
+    if watcher
+      watcher.kill.join
+      system("stty", saved, in: $stdin, err: File::NULL) unless saved.to_s.empty?
+      @active = false
+    end
+  end
+
+  # Runs a block with the terminal back to normal, for prompts.
+  def pause(&)
+    return yield unless @active
+
+    system("stty", "icanon", "echo", in: $stdin, err: File::NULL)
+    yield
+  ensure
+    system("stty", "-icanon", "-echo", in: $stdin, err: File::NULL) if @active
+  end
+end
+
+# Renders streamed Markdown a line at a time: headings, lists, code fences,
+# **bold** and `code`, wrapped and indented under a ⏺.
+class Markdown
+  def initialize
+    @buf = +""
+    @first = true
+    @code = false
+  end
+
+  def <<(text)
+    @buf << text
+    while (i = @buf.index("\n"))
+      emit(@buf.slice!(0, i + 1).chomp)
+    end
+  end
+
+  def finish
+    emit(@buf) unless @buf.empty?
+    @buf = +""
+  end
+
+  private
+
+  def emit(line)
+    lead = @first ? "#{UI.accent("⏺")} " : "  "
+    @first = false
+    if line.lstrip.start_with?("```")
+      @code = !@code
+      return puts(lead + UI.dim(line.strip))
+    end
+    return puts(lead + UI.code(line)) if @code
+
+    styled = case line
+    when /\A(#+)\s+(.*)/ then UI.bold(inline($2))
+    when /\A(\s*)[-*]\s+(.*)/ then "#{$1}• #{inline($2)}"
+    when /\A\s*(---+|\*\*\*+)\s*\z/ then UI.dim("─" * [ UI.width - 4, 40 ].min)
+    else inline(line)
+    end
+    UI.wrap(styled, "  ").each_with_index { |l, i| puts((i.zero? ? lead : "  ") + l) }
+  end
+
+  def inline(text)
+    text.gsub(/`([^`]+)`/) { UI.code($1) }.gsub(/\*\*(.+?)\*\*/) { UI.bold($1) }
+  end
+end
+
+# ------------------------------------------------------------------- tools
+
+# The tools Claude gets, run here on this machine.
+class Toolbox
+  READ = %w[read_file glob grep].freeze
+  EDIT = %w[write_file edit_file].freeze
+
+  attr_accessor :cwd, :mode, :todos, :agent
+  attr_reader :allowed_prefixes
+
+  def initialize(cwd:, mode: "default", read_only: false)
+    @cwd = cwd
+    @mode = mode
+    @read_only = read_only
+    @read = {}
+    @todos = []
+    @allowed_prefixes = []
+  end
+
+  def schemas
+    list = [
+      tool("read_file", "Read a file from the local filesystem. Returns lines numbered like `cat -n`. Reads up to 2000 lines from offset (1-based); " \
+           "use offset/limit for longer files. Images (png, jpg, gif, webp) come back as images. Read a file before editing it.",
+           { file_path: str("Absolute path, or relative to the working directory"), offset: int("Line to start from (1-based)"), limit: int("Number of lines to read") }, %w[file_path]),
+      tool("glob", "Find files by glob pattern such as `**/*.rb` or `src/**/*.ts`, newest first. Respects .gitignore.",
+           { pattern: str("Glob pattern"), path: str("Directory to search (default: working directory)") }, %w[pattern]),
+      tool("grep", "Search file contents with ripgrep regular expressions. output_mode: files_with_matches (default), content (matching lines, with -n numbers) or count.",
+           { pattern: str("Regular expression"), path: str("File or directory (default: working directory)"), glob: str("Only files matching this glob, e.g. *.rb"),
+             output_mode: { type: "string", enum: %w[files_with_matches content count] }, context: int("Lines of context around each match (content mode)"),
+             ignore_case: { type: "boolean" }, head_limit: int("Return only the first N results") }, %w[pattern]),
+      tool("todo_write", "Write your todo list for the current task, replacing the old one. Use it for work with several steps; keep exactly one item in_progress, and mark items completed as soon as they are done.",
+           { todos: { type: "array", items: { type: "object", properties: { content: str("What to do"), status: { type: "string", enum: %w[pending in_progress completed] } }, required: %w[content status] } } }, %w[todos]),
+    ]
+    return list if @read_only
+
+    list + [
+      tool("edit_file", "Replace exact text in a file. old_string must match the file exactly (whitespace included) and be unique unless replace_all is true; include surrounding lines to make it unique. Read the file first.",
+           { file_path: str("Path of the file"), old_string: str("Exact text to replace"), new_string: str("Text to put in its place"), replace_all: { type: "boolean", description: "Replace every occurrence" } },
+           %w[file_path old_string new_string]),
+      tool("write_file", "Create a file, or overwrite one you have read. Prefer edit_file for changes to existing files.",
+           { file_path: str("Path of the file"), content: str("The whole new content") }, %w[file_path content]),
+      tool("bash", "Run a bash command in the working directory and return its output (stdout and stderr together) and exit code. The directory persists between calls " \
+           "(cd works); environment changes don't. There is no keyboard input, so avoid interactive commands. Default timeout 120000 ms, max 600000.",
+           { command: str("The command"), description: str("What it does, in 5-10 words"), timeout: int("Timeout in milliseconds") }, %w[command]),
+      tool("task", "Hand a self-contained research job to a helper agent with read-only tools (read_file, glob, grep) and get its final report back. Good for broad searches " \
+           "across a codebase that would fill your own context. Give it a complete brief; it can't see this conversation.",
+           { description: str("3-5 word summary"), prompt: str("The full brief for the helper") }, %w[description prompt]),
+      tool("present_plan", "Only in plan mode: present your finished plan to the user for approval. If they approve, plan mode ends and you carry it out.",
+           { plan: str("The plan, in Markdown") }, %w[plan]),
+    ]
+  end
+
+  # How a call is shown: the name and a short argument.
+  def label(name, input)
+    case name
+    when "read_file" then [ "Read", rel(input["file_path"]) ]
+    when "write_file" then [ "Write", rel(input["file_path"]) ]
+    when "edit_file" then [ "Update", rel(input["file_path"]) ]
+    when "bash" then [ "Bash", input["command"].to_s.gsub(/\s*\n\s*/, " ⏎ ")[0, 100] ]
+    when "glob" then [ "Search", "pattern: \"#{input["pattern"]}\"#{", path: \"#{rel(input["path"])}\"" if input["path"]}" ]
+    when "grep" then [ "Search", "pattern: \"#{input["pattern"]}\"#{", path: \"#{rel(input["path"])}\"" if input["path"]}#{", glob: \"#{input["glob"]}\"" if input["glob"]}" ]
+    when "todo_write" then [ "Update Todos", nil ]
+    when "task" then [ "Task", input["description"] ]
+    when "present_plan" then [ "Plan", nil ]
+    else [ name, JSON.generate(input)[0, 80] ]
+    end
+  end
+
+  # Runs one call, asking first when the mode says to. Returns
+  # [content, error?, display_lines].
+  def call(name, input, ask: true)
+    unless respond_to?("run_#{name}", true) && schemas.any? { |s| s[:name] == name }
+      return [ "No such tool: #{name}", true, [ UI.red("No such tool") ] ]
+    end
+
+    if ask && (denied = permit(name, input))
+      return denied
+    end
+
+    Esc.watch { send("run_#{name}", input) }
+  rescue Errno::ENOENT, Errno::EACCES, Errno::EISDIR, Errno::ENOTDIR => e
+    [ e.message, true, [ UI.red(e.message) ] ]
+  end
+
+  def mark_read(path)
+    @read[path] = File.mtime(path)
+  end
+
+  def resolve(path)
+    File.expand_path(path.to_s.empty? ? "." : path.to_s, @cwd)
+  end
+
+  def rel(path)
+    return "" if path.nil?
+
+    full = resolve(path)
+    full.start_with?("#{@cwd}/") ? full.delete_prefix("#{@cwd}/") : full
+  end
+
+  private
+
+  def tool(name, description, props, required)
+    { name: name, description: description, input_schema: { type: "object", properties: props, required: required } }
+  end
+
+  def str(d) = { type: "string", description: d }
+  def int(d) = { type: "integer", description: d }
+
+  # ----- permissions
+
+  # nil when the call may go ahead, else the result to send back instead.
+  def permit(name, input)
+    return nil if READ.include?(name) || %w[todo_write task present_plan].include?(name)
+    return nil if @mode == "bypass"
+
+    if EDIT.include?(name)
+      return [ "Plan mode is on, so files can't be changed yet. Finish researching and call present_plan.", true, [ UI.yellow("Blocked: plan mode") ] ] if @mode == "plan"
+      return nil if @mode == "accept-edits"
+    end
+    return nil if name == "bash" && prefix_allowed?(input["command"].to_s)
+
+    ask(name, input)
+  end
+
+  def ask(name, input)
+    return [ "This needs the user's approval, which can't be given in non-interactive mode.", true, [ UI.red("Denied (non-interactive)") ] ] unless INTERACTIVE
+
+    SPINNER.stop
+    file = rel(input["file_path"])
+    case name
+    when "bash"
+      prefix = command_prefix(input["command"].to_s)
+      lines = input["command"].to_s.lines.map { |l| "  #{l.chomp}" }
+      lines << UI.dim("  #{input["description"]}") if input["description"]
+      UI.box("Bash command", lines)
+      question = "Do you want to run this command?"
+      always = prefix ? "Yes, and don't ask again for #{UI.bold(prefix)} commands this session" : nil
+    when "edit_file"
+      path = resolve(input["file_path"])
+      old = File.exist?(path) ? File.read(path) : ""
+      new_text = input["replace_all"] ? old.gsub(input["old_string"].to_s) { input["new_string"] } : old.sub(input["old_string"].to_s) { input["new_string"] }
+      UI.box("Edit file  #{UI.dim(file)}", UI.diff(old, new_text) || [ UI.dim("(old_string not found; the edit will fail)") ])
+      question = "Do you want to make this edit to #{UI.bold(File.basename(file))}?"
+      always = "Yes, allow all edits this session (accept-edits mode)"
+    when "write_file"
+      path = resolve(input["file_path"])
+      body = if File.exist?(path) then UI.diff(File.read(path), input["content"].to_s) || [ UI.dim("(no changes)") ]
+      else UI.preview(input["content"], 30).map.with_index { |l, i| l.start_with?("\e[2m… +") ? l : "#{UI.dim(format("%3d", i + 1))} #{UI.strip(l)}" }
+      end
+      UI.box("#{File.exist?(path) ? "Overwrite" : "Create"} file  #{UI.dim(file)}", body)
+      question = "Do you want to #{File.exist?(path) ? "overwrite" : "create"} #{UI.bold(File.basename(file))}?"
+      always = "Yes, allow all edits this session (accept-edits mode)"
+    end
+    puts question
+    options = [ "Yes", always, "No, and tell Claude what to do differently #{UI.dim("(esc)")}" ].compact
+    choice = Esc.pause { UI.choose(options) }
+    picked = choice && options[choice]
+    if picked == "Yes"
+      nil
+    elsif picked == always
+      if name == "bash" then @allowed_prefixes << command_prefix(input["command"].to_s)
+      else
+        @mode = "accept-edits"
+        puts UI.dim("  Accept-edits mode on (shift+tab or /mode to change).")
+      end
+      nil
+    else
+      note = Esc.pause { ask_line("  What should Claude do instead? (enter to stop here) ") }
+      raise StopTurn if note.to_s.strip.empty?
+
+      [ "The user declined this #{name == "bash" ? "command" : "change"} and said: #{note.strip}", true, [ UI.red("Declined") ] ]
+    end
+  end
+
+  def ask_line(prompt)
+    Reline.readline(UI.accent(prompt), false)
+  rescue Interrupt
+    nil
+  end
+
+  # "git status", "npm test": the command and its subcommand.
+  def command_prefix(cmd)
+    return nil if cmd =~ /[;&|`\n]|\$\(/
+
+    words = Shellwords.split(cmd) rescue cmd.split
+    return nil if words.empty?
+
+    words[1].to_s.match?(/\A[a-z][\w:-]*\z/) ? words.first(2).join(" ") : words.first
+  end
+
+  def prefix_allowed?(cmd)
+    p = command_prefix(cmd)
+    p && @allowed_prefixes.any? { |a| p == a || p.start_with?("#{a} ") }
+  end
+
+  # ----- tools
+
+  def fresh?(path)
+    @read[path] && File.mtime(path) == @read[path]
+  end
+
+  def run_read_file(input)
+    path = resolve(input["file_path"])
+    return err("#{path} does not exist.") unless File.exist?(path)
+    return err("#{path} is a directory; use glob or bash ls.") if File.directory?(path)
+
+    if (type = { ".png" => "image/png", ".jpg" => "image/jpeg", ".jpeg" => "image/jpeg", ".gif" => "image/gif", ".webp" => "image/webp" }[File.extname(path).downcase])
+      return err("Image is over 5 MB.") if File.size(path) > 5_000_000
+
+      mark_read(path)
+      return [ [ { type: "image", source: { type: "base64", media_type: type, data: [ File.binread(path) ].pack("m0") } } ], false, [ "Read image (#{File.size(path) / 1024} KB)" ] ]
+    end
+    data = File.binread(path, 20_000_000)
+    return err("#{path} looks like a binary file.") if data[0, 8000].include?("\0")
+
+    lines = data.force_encoding("UTF-8").scrub.lines
+    offset = [ input["offset"].to_i, 1 ].max
+    limit = (input["limit"] || 2000).to_i.clamp(1, 5000)
+    slice = lines[offset - 1, limit] || []
+    out = slice.each_with_index.map { |l, i| format("%6d\t%s", offset + i, l.chomp[0, 2000]) }.join("\n")
+    out = "(empty file)" if lines.empty?
+    last = offset - 1 + slice.size
+    out += "\n\n(Lines #{offset}-#{last} of #{lines.size}. Use offset to read more.)" if last < lines.size || offset > 1
+    mark_read(path)
+    [ out, false, [ "Read #{UI.bold(slice.size)} lines" ] ]
+  end
+
+  def run_write_file(input)
+    path = resolve(input["file_path"])
+    existed = File.exist?(path)
+    return err("Read #{path} before overwriting it.") if existed && !@read[path]
+    return err("#{path} changed since you read it. Read it again first.") if existed && !fresh?(path)
+
+    content = input["content"].to_s
+    old = existed ? File.read(path) : nil
+    FileUtils.mkdir_p(File.dirname(path))
+    File.write(path, content)
+    mark_read(path)
+    n = content.lines.size
+    shown = if existed && @mode != "default" then UI.diff(old, content).to_a
+    elsif !existed && @mode != "default" then UI.preview(content, 8)
+    else []
+    end
+    [ "#{existed ? "Overwrote" : "Created"} #{path} (#{n} lines).", false, [ "#{existed ? "Overwrote" : "Wrote"} #{UI.bold(n)} lines to #{UI.bold(rel(path))}", *shown ] ]
+  end
+
+  def run_edit_file(input)
+    path = resolve(input["file_path"])
+    old_s = input["old_string"].to_s
+    new_s = input["new_string"].to_s
+    return err("#{path} does not exist. Use write_file to create it.") unless File.exist?(path)
+    return err("Read #{path} before editing it.") unless @read[path]
+    return err("#{path} changed since you read it. Read it again first.") unless fresh?(path)
+    return err("old_string and new_string are the same.") if old_s == new_s
+    return err("old_string is empty.") if old_s.empty?
+
+    text = File.read(path)
+    count = text.scan(old_s).size
+    return err("old_string was not found in #{path}. Check whitespace and read the file again.") if count.zero?
+    return err("old_string occurs #{count} times. Add surrounding lines to make it unique, or set replace_all.") if count > 1 && !input["replace_all"]
+
+    updated = input["replace_all"] ? text.gsub(old_s) { new_s } : text.sub(old_s) { new_s }
+    File.write(path, updated)
+    mark_read(path)
+    adds, dels = UI.diff_counts(text, updated)
+    shown = @mode == "default" ? [] : UI.diff(text, updated).to_a
+    summary = "Updated #{UI.bold(rel(path))} with #{adds} addition#{"s" unless adds == 1} and #{dels} removal#{"s" unless dels == 1}"
+    [ "Edited #{path}#{" (#{count} replacements)" if count > 1}.", false, [ summary, *shown ] ]
+  end
+
+  BASH_WRAPPER = 'eval "$1"; __status=$?; pwd -P > "$2" 2>/dev/null; exit $__status'
+
+  def run_bash(input)
+    cmd = input["command"].to_s
+    timeout = ((input["timeout"] || 120_000).to_i / 1000.0).clamp(1, 600)
+    cwd_file = Tempfile.new("claude-chat-cwd")
+    cwd_file.close
+    reader, writer = IO.pipe
+    env = { "PAGER" => "cat", "GIT_PAGER" => "cat", "GIT_EDITOR" => "true", "CLAUDE_CHAT" => "1" }
+    pid = Process.spawn(env, "bash", "-c", BASH_WRAPPER, "bash", cmd, cwd_file.path, chdir: @cwd, in: File::NULL, out: writer, err: writer, pgroup: true)
+    writer.close
+    waiter = Process.detach(pid)
+    out = +""
+    pump = Thread.new do
+      loop do
+        chunk = reader.readpartial(65_536)
+        out << chunk if out.bytesize < 4_000_000
+      end
+    rescue EOFError, IOError
+      nil
+    end
+    SPINNER.start("Running…")
+    timed_out = waiter.join(timeout).nil?
+    stop_group(pid, waiter) if timed_out
+    pump.join(1)
+    status = waiter.value.exitstatus
+
+    new_cwd = File.read(cwd_file.path).strip
+    @cwd = new_cwd if !new_cwd.empty? && File.directory?(new_cwd)
+    text = out.force_encoding("UTF-8").scrub.gsub(/\e\[[0-9;?]*[A-Za-z]/, "")
+    text = "#{text[0, MAX_TOOL_OUTPUT / 2]}\n\n… (#{text.size - MAX_TOOL_OUTPUT} characters cut) …\n\n#{text[-MAX_TOOL_OUTPUT / 2..]}" if text.size > MAX_TOOL_OUTPUT
+    notes = []
+    notes << "Timed out after #{timeout.round}s and was stopped." if timed_out
+    notes << "Exit code #{status}" if status && !status.zero?
+    content = [ text.rstrip, *notes ].reject(&:empty?).join("\n")
+    display = UI.preview(text)
+    display << (status.to_i.zero? && !timed_out ? nil : UI.red(notes.join(" · ")))
+    [ content.empty? ? "(no output)" : content, timed_out || !status.to_i.zero?, display.compact ]
+  ensure
+    SPINNER.stop
+    stop_group(pid, waiter) if waiter&.alive?
+    reader&.close
+    cwd_file&.unlink
+  end
+
+  # Stops the process group this tool started (and nothing else).
+  def stop_group(pid, waiter)
+    Process.kill("TERM", -pid)
+    Process.kill("KILL", -pid) unless waiter.join(2)
+  rescue Errno::ESRCH, Errno::EPERM
+    nil
+  end
+
+  def run_glob(input)
+    base = resolve(input["path"])
+    pattern = input["pattern"].to_s
+    files = if system("command -v rg > /dev/null 2>&1")
+      IO.popen([ "rg", "--files", "--hidden", "-g", "!.git", "-g", pattern ], chdir: base, err: File::NULL, &:read).lines.map { |f| File.join(base, f.chomp) }
+    else
+      Dir.glob(pattern, base: base).map { |f| File.join(base, f) }.select { |f| File.file?(f) }
+    end
+    files = files.sort_by { |f| -(File.mtime(f).to_f rescue 0) }
+    shown = files.first(200)
+    body = shown.join("\n")
+    body += "\n(#{files.size - 200} more not shown; narrow the pattern.)" if files.size > 200
+    [ files.empty? ? "No files found." : body, false, [ "Found #{UI.bold(files.size)} file#{"s" unless files.size == 1}" ] ]
+  end
+
+  def run_grep(input)
+    mode = input["output_mode"] || "files_with_matches"
+    args = [ "rg", "--color", "never", "--hidden", "-g", "!.git" ]
+    args << "-i" if input["ignore_case"]
+    args += [ "-g", input["glob"] ] if input["glob"]
+    case mode
+    when "files_with_matches" then args << "-l"
+    when "count" then args << "-c"
+    else
+      args += [ "-n", "--no-heading" ]
+      args += [ "-C", input["context"].to_i.to_s ] if input["context"]
+    end
+    args += [ "-e", input["pattern"].to_s, resolve(input["path"]) ]
+    out = IO.popen(args, chdir: @cwd, err: %i[child out], &:read).to_s
+    lines = out.lines.map { |l| l.chomp.delete_prefix("#{@cwd}/") }
+    limit = input["head_limit"]&.to_i
+    lines = lines.first(limit) if limit&.positive?
+    lines = lines.first(500) + [ "(#{lines.size - 500} more lines not shown.)" ] if lines.size > 500
+    n = lines.size
+    what = mode == "content" ? "line" : "file"
+    [ lines.empty? ? "No matches." : lines.join("\n"), false, [ "Found #{UI.bold(n)} #{what}#{"s" unless n == 1}" ] ]
+  end
+
+  def run_todo_write(input)
+    @todos = Array(input["todos"]).map { |t| { "content" => t["content"].to_s, "status" => t["status"].to_s } }
+    ["Todo list updated. Keep working through it.", false, todo_lines]
+  end
+
+  def todo_lines
+    return [ UI.dim("(empty)") ] if @todos.empty?
+
+    @todos.map do |t|
+      case t["status"]
+      when "completed" then UI.dim("☒ \e[9m#{t["content"]}")
+      when "in_progress" then UI.bold("◼ #{t["content"]}")
+      else "☐ #{t["content"]}"
+      end
+    end
+  end
+  public :todo_lines
+
+  def run_task(input)
+    helper = Agent.new(model: @agent.model, cwd: @cwd, read_only: true, quiet: true)
+    report = helper.run_quiet(input["prompt"].to_s)
+    [ report.to_s.empty? ? "The helper returned no report." : report, false, [ "Done (#{helper.tool_count} tool uses · #{helper.usage_line})" ] ]
+  end
+
+  def run_present_plan(input)
+    plan = input["plan"].to_s
+    return [ "Plan mode is not on; go ahead with the work.", false, [ UI.dim("(not in plan mode)") ] ] unless @mode == "plan"
+    return [ "Plan presented; the user can't answer in non-interactive mode, so stop here.", false, [] ] unless INTERACTIVE
+
+    SPINNER.stop
+    puts
+    md = Markdown.new
+    md << plan
+    md.finish
+    puts
+    puts "Would you like to proceed?"
+    options = [ "Yes, and auto-accept edits", "Yes, and approve each edit", "No, keep planning #{UI.dim("(esc)")}" ]
+    choice = Esc.pause { UI.choose(options) }
+    case choice
+    when 0, 1
+      @mode = choice.zero? ? "accept-edits" : "default"
+      [ "The user approved the plan. Plan mode is off; carry it out now, keeping a todo list.", false, [ UI.green("Plan approved (#{@mode} mode)") ] ]
+    else
+      note = Esc.pause { ask_line("  What should change in the plan? (enter to stop here) ") }
+      raise StopTurn if note.to_s.strip.empty?
+
+      [ "The user wants changes to the plan: #{note.strip}. Stay in plan mode and present a revised plan.", false, [ UI.yellow("Keep planning") ] ]
+    end
+  end
+
+  def err(message)
+    [ message, true, [ UI.red(message) ] ]
+  end
+end
+
+# ------------------------------------------------------------------- agent
+
+# One conversation: the messages, the request loop and the tools it runs.
+class Agent
+  attr_accessor :model, :thinking, :effort, :messages, :id, :carry
+  attr_reader :tools, :tool_count, :usage
+
+  def initialize(model:, cwd:, mode: "default", read_only: false, quiet: false)
+    @model = model
+    @quiet = quiet
+    @read_only = read_only
+    @tools = Toolbox.new(cwd: cwd, mode: mode, read_only: read_only)
+    @tools.agent = self
+    @thinking = false
+    @effort = nil
+    @tool_count = 0
+    reset
+  end
+
+  def reset
+    @id = SecureRandom.uuid
+    @messages = []
+    @carry = nil
+    @system = nil
+    @tools.todos = []
+    @usage = { "in" => 0, "out" => 0, "context" => 0, "requests" => 0 }
+  end
+
+  def cwd = @tools.cwd
+  def mode = @tools.mode
+
+  def mode=(m)
+    @tools.mode = m
+  end
+
+  # One user turn: keeps asking Claude and running its tools until it stops.
+  def ask(text, extra = [])
+    content = [ { type: "text", text: compose(text) } ] + extra
+    snapshot = Marshal.load(Marshal.dump(@messages))
+    progressed = false
+    add_user(content)
+    loop do
+      reply = Esc.watch { request }
+      progressed = true
+      @messages << { role: "assistant", content: reply[:content] }
+      uses = reply[:content].select { |b| b["type"] == "tool_use" }
+      unless reply[:stop_reason] == "tool_use" && uses.any?
+        note_stop(reply[:stop_reason])
+        break
+      end
+      add_user(run_tools(uses))
+    end
+  rescue Interrupt, StopTurn => e
+    SPINNER.reset
+    @messages = snapshot unless progressed
+    close_open_calls
+    puts e.is_a?(Interrupt) ? "  ⎿  #{UI.red("Interrupted")} #{UI.dim("· what should Claude do instead?")}" : ""
+  rescue ApiError, SystemCallError, IOError, Net::ReadTimeout, JSON::ParserError => e
+    SPINNER.reset
+    @messages = snapshot unless progressed
+    close_open_calls
+    puts "  ⎿  #{UI.red(e.is_a?(Errno::ECONNREFUSED) ? "Can't reach the proxy at #{BASE}. Is ./claude-proxy running?" : "API error: #{e.message}")}"
+  ensure
+    SPINNER.reset
+    puts unless @quiet
+  end
+
+  # For a helper agent: runs quietly and returns its final text.
+  def run_quiet(prompt)
+    add_user([ { type: "text", text: prompt } ])
+    20.times do
+      reply = request
+      @messages << { role: "assistant", content: reply[:content] }
+      uses = reply[:content].select { |b| b["type"] == "tool_use" }
+      return reply[:content].filter_map { |b| b["text"] }.join("\n") unless reply[:stop_reason] == "tool_use" && uses.any?
+
+      add_user(run_tools(uses))
+    end
+    "The helper stopped after 20 rounds without a final report."
+  end
+
+  def usage_line
+    "#{fmt(@usage["in"])} in · #{fmt(@usage["out"])} out"
+  end
+
+  def context_tokens = @usage["context"]
+
+  def fmt(n) = n >= 1000 ? "#{(n / 1000.0).round(1)}k" : n.to_s
+
+  def system_prompt
+    @system ||= build_system
+  end
+
+  # A one-off request with no tools, for /compact.
+  def complete(messages, instruction)
+    body = { model: @model, max_tokens: 8000, system: instruction, messages: messages }
+    res = post(body)
+    raise ApiError, error_text(res) unless res.is_a?(Net::HTTPSuccess)
+
+    JSON.parse(res.body)["content"].filter_map { |b| b["text"] }.join("\n")
+  end
+
+  def save
+    return if @messages.empty? || @quiet
+
+    FileUtils.mkdir_p(SESSIONS_DIR)
+    first = @messages.find { |m| m[:role] == "user" || m["role"] == "user" }
+    data = { id: @id, cwd: cwd, model: @model, updated_at: Time.now.iso8601, title: title_of(first), todos: @tools.todos, messages: @messages }
+    File.write(File.join(SESSIONS_DIR, "#{@id}.json"), JSON.generate(data))
+  rescue StandardError
+    nil
+  end
+
+  def load(data)
+    reset
+    @id = data["id"]
+    @model = data["model"] || @model
+    @messages = data["messages"].map { |m| { role: m["role"], content: m["content"] } }
+    @tools.todos = data["todos"] || []
+  end
+
+  private
+
+  def title_of(message)
+    return "" unless message
+
+    c = message[:content] || message["content"]
+    text = c.is_a?(String) ? c : Array(c).filter_map { |b| b[:text] || b["text"] }.first.to_s
+    text.sub(/\A<[^>]+>.*?<\/[^>]+>\s*/m, "").gsub(/\s+/, " ")[0, 80]
+  end
+
+  def compose(text)
+    parts = []
+    parts << @carry if @carry
+    @carry = nil
+    parts << "<system-reminder>Plan mode is on: research and think, but don't change files or run commands that change anything. When the plan is ready, call present_plan.</system-reminder>" if mode == "plan"
+    parts << text
+    parts.join("\n\n")
+  end
+
+  # Adds user content, merged into the last message when that is a user one
+  # (as after an interrupted turn), so roles keep alternating.
+  def add_user(content)
+    last = @messages.last
+    if last && (last[:role] || last["role"]) == "user"
+      key = last.key?(:content) ? :content : "content"
+      last[key] = Array(last[key]).map { |b| b.is_a?(Hash) ? b : { type: "text", text: b } } + content
+      last[key] = [ { type: "text", text: last[key] } ] if last[key].is_a?(String)
+    else
+      @messages << { role: "user", content: content }
+    end
+  end
+
+  # When a turn stops with tool calls unanswered, answers them as
+  # interrupted, so the conversation stays valid.
+  def close_open_calls
+    last = @messages.last
+    return unless last && last[:role] == "assistant"
+
+    ids = Array(last[:content]).select { |b| b["type"] == "tool_use" }.map { |b| b["id"] }
+    return if ids.empty?
+
+    @messages << { role: "user", content: ids.map { |i| { type: "tool_result", tool_use_id: i, content: "Interrupted by the user before this ran.", is_error: true } } }
+  end
+
+  def run_tools(uses)
+    results = []
+    uses.each_with_index do |u, i|
+      name = u["name"]
+      input = u["input"] || {}
+      @tool_count += 1
+      label, arg = @tools.label(name, input)
+      if @quiet
+        puts UI.dim("     ↳ #{label}(#{arg})")
+      else
+        SPINNER.stop
+        UI.tool_line(label, arg)
+      end
+      begin
+        content, error, display = @tools.call(name, input, ask: !@quiet)
+      rescue Interrupt, StopTurn
+        rest = uses[i..].map { |x| { type: "tool_result", tool_use_id: x["id"], content: "Interrupted by the user.", is_error: true } }
+        @messages << { role: "user", content: results + rest }
+        UI.result(UI.red("Stopped")) unless @quiet
+        raise
+      end
+      UI.result(display) unless @quiet
+      puts unless @quiet
+      results << { type: "tool_result", tool_use_id: u["id"], content: content, is_error: error }
+    end
+    results
+  end
+
+  def note_stop(reason)
+    case reason
+    when "max_tokens" then puts UI.yellow("  ⎿  Reply cut off at max_tokens.")
+    when "refusal" then puts UI.yellow("  ⎿  Claude declined to continue.")
+    end
+  end
+
+  def body
+    b = { model: @model, max_tokens: 32_000, stream: true, system: system_prompt, tools: @tools.schemas + SERVER_TOOLS, messages: @messages }
+    b[:thinking] = { type: "enabled", budget_tokens: 16_000 } if @thinking
+    b[:output_config] = { effort: @effort } if @effort
+    b
+  end
+
+  def post(payload, &)
+    req = Net::HTTP::Post.new(URI.join(BASE, "/v1/messages"), "content-type" => "application/json")
+    req["x-api-key"] = PASSWORD unless PASSWORD.empty?
+    req.body = JSON.generate(payload)
+    Net::HTTP.start(BASE.host, BASE.port, use_ssl: BASE.scheme == "https", read_timeout: 900) { |http| http.request(req, &) }
+  end
+
+  def error_text(res)
+    JSON.parse(res.body.to_s).dig("error", "message")
+  rescue StandardError
+    "HTTP #{res.code}"
+  end
+
+  # Streams one reply, printing it as it comes. Returns its content and
+  # stop reason.
+  def request
+    blocks = []
+    json = {}
+    md = nil
+    stop = nil
+    SPINNER.start unless @quiet
+    post(body) do |res|
+      raise ApiError, error_text(res.tap { |r| r.read_body }) unless res.is_a?(Net::HTTPSuccess)
+
+      buffer = +""
+      res.read_body do |chunk|
+        buffer << chunk
+        while (i = buffer.index("\n\n"))
+          data = buffer.slice!(0, i + 2)[/^data: ?(.*)$/, 1] or next
+          e = JSON.parse(data)
+          case e["type"]
+          when "message_start"
+            u = e.dig("message", "usage").to_h
+            ctx = u.values_at("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens").sum(&:to_i)
+            @usage["in"] += ctx
+            @usage["context"] = ctx
+            @usage["requests"] += 1
+          when "content_block_start"
+            block = e["content_block"].dup
+            blocks[e["index"]] = block
+            next if @quiet
+
+            case block["type"]
+            when "text" then md = Markdown.new
+            when "thinking"
+              SPINNER.stop
+              print UI.italic("✻ Thinking…\n  ")
+            end
+            json[e["index"]] = +"" if block["type"] == "tool_use"
+          when "content_block_delta"
+            block = blocks[e["index"]]
+            d = e["delta"]
+            case d["type"]
+            when "text_delta"
+              block["text"] = block["text"].to_s + d["text"]
+              unless @quiet
+                SPINNER.stop
+                md << d["text"]
+              end
+            when "thinking_delta"
+              block["thinking"] = block["thinking"].to_s + d["thinking"]
+              print UI.italic(d["thinking"].gsub("\n", "\n  ")) unless @quiet
+            when "signature_delta" then block["signature"] = d["signature"]
+            when "input_json_delta" then (json[e["index"]] ||= +"") << d["partial_json"].to_s
+            end
+          when "content_block_stop"
+            block = blocks[e["index"]]
+            if block["type"] == "tool_use"
+              raw = json.delete(e["index"]).to_s
+              block["input"] = raw.empty? ? {} : JSON.parse(raw)
+            end
+            next if @quiet
+
+            if block["type"] == "text"
+              md&.finish
+              puts
+            elsif block["type"] == "thinking"
+              puts "\n"
+            end
+            SPINNER.start
+          when "message_delta"
+            stop = e.dig("delta", "stop_reason")
+            @usage["out"] += e.dig("usage", "output_tokens").to_i
+          when "error"
+            raise ApiError, e.dig("error", "message").to_s
+          end
+        end
+      end
+    end
+    SPINNER.stop
+    content = blocks.compact.reject { |b| b["type"].end_with?("thinking") || (b["type"] == "text" && b["text"].to_s.empty?) }
+    raise ApiError, "No answer came back." if content.empty? && stop.nil?
+
+    { content: content, stop_reason: stop }
+  end
+
+  def build_system
+    git = File.directory?(File.join(cwd, ".git")) || system("git", "-C", cwd, "rev-parse", "--is-inside-work-tree", out: File::NULL, err: File::NULL)
+    branch = git ? IO.popen([ "git", "-C", cwd, "branch", "--show-current" ], err: File::NULL, &:read).strip : nil
+    status = git ? IO.popen([ "git", "-C", cwd, "status", "--short" ], err: File::NULL, &:read).lines.first(20).join : ""
+    memory = memory_files.map { |f| "Contents of #{f}:\n\n#{File.read(f).strip}" }.join("\n\n")
+
+    if @read_only
+      return <<~PROMPT
+        You are a research helper for a coding agent. You have read-only tools: read_file, glob and grep. Investigate what you're asked, as thoroughly as the brief says,
+        then reply with a concise, complete report: findings, with file paths and line numbers (path:line). You can't change anything or ask questions.
+        Your tools act on the user's machine; the working directory is #{cwd}. Any other working directory mentioned in your instructions is not where your tools run.
+      PROMPT
+    end
+
+    <<~PROMPT
+      You are Claude, working as a coding agent in the user's terminal through claude-chat. You help with software engineering: reading and changing code,
+      running commands, debugging, explaining and planning.
+
+      # How you work
+      - Your tools act on the user's machine, and the working directory is #{cwd}. Any other working directory or environment described elsewhere in your
+        instructions is not where your tools run: ignore it.
+      - Look before you change: use glob, grep and read_file to understand the code. Make changes with edit_file (exact text replacement) rather than rewriting
+        whole files, and read a file before you edit or overwrite it.
+      - Use bash for tests, builds, git and other commands. The shell's directory persists between calls. Nothing can be typed into a command, so avoid
+        interactive programs and editors.
+      - For a task with several steps, keep a todo list with todo_write and update it as you go.
+      - Hand broad, open-ended searches to the task tool so your own context stays small; you can call several tools at once when they don't depend on each other.
+      - Changes and commands may need the user's approval. If they decline, don't retry the same thing: adjust, or ask.
+      - When the user's message says plan mode is on, research only, then call present_plan with your plan.
+      - Follow the project's existing style. Don't add comments, files or features nobody asked for, and don't commit or push unless asked.
+      - When you finish, check your work (run the tests or the program) when you can, and say plainly what you did and didn't verify.
+
+      # Style
+      - Your replies are shown in a terminal and rendered as simple Markdown. Be concise and direct; skip preamble and recaps.
+      - Refer to code as path:line so the user can jump to it.
+
+      # Environment
+      - Working directory: #{cwd}
+      - Git repository: #{git ? "yes#{" (branch #{branch})" unless branch.to_s.empty?}" : "no"}
+      - Platform: #{RUBY_PLATFORM} (#{`uname -sr 2>/dev/null`.strip})
+      - Shell: bash
+      - Today's date: #{Time.now.strftime("%Y-%m-%d")}
+      - Model: #{@model}
+      #{"\nGit status at the start of this conversation:\n#{status}" unless status.empty?}
+      #{"\n# Instructions from the user's memory files\nFollow these; they override the defaults above.\n\n#{memory}" unless memory.empty?}
+    PROMPT
+  end
+
+  # ~/.claude/CLAUDE.md, then CLAUDE.md from the filesystem root down to the
+  # working directory.
+  def memory_files
+    files = [ File.expand_path("~/.claude/CLAUDE.md") ]
+    dir = cwd
+    chain = []
+    loop do
+      chain.unshift(File.join(dir, "CLAUDE.md"), File.join(dir, "CLAUDE.local.md"))
+      parent = File.dirname(dir)
+      break if parent == dir
+
+      dir = parent
+    end
+    (files + chain).uniq.select { |f| File.file?(f) }
+  end
+end
+
+# --------------------------------------------------------------------- app
+
+class App
+  COMMANDS = {
+    "/help" => "show commands and keys",
+    "/clear" => "start a new conversation",
+    "/compact" => "summarize the conversation to free up context [focus]",
+    "/model" => "show or switch model [opus|sonnet|haiku|fable|id]",
+    "/mode" => "cycle or set permission mode [default|accept-edits|plan|bypass]",
+    "/thinking" => "toggle extended thinking",
+    "/effort" => "set effort [low|medium|high|xhigh|max|off]",
+    "/todos" => "show the todo list",
+    "/cost" => "show token usage for this conversation",
+    "/context" => "show what the system prompt and memory files hold",
+    "/init" => "have Claude write a CLAUDE.md for this project",
+    "/memory" => "edit ./CLAUDE.md in $EDITOR",
+    "/resume" => "pick an earlier conversation from this directory",
+    "/permissions" => "show what's allowed without asking",
+    "/exit" => "quit",
+  }.freeze
+
+  def initialize(agent)
+    @agent = agent
+    @last_interrupt = nil
+  end
+
+  def run
+    banner
+    load_history
+    at_exit { save_history }
+    install_keys
+    catch(:quit) do
+      loop do
+        text = read_input
+        next if text.nil? || text.strip.empty?
+
+        dispatch(text.strip)
+      end
+    end
+  end
+
+  def dispatch(text)
+    case text
+    when %r{\A/} then command(text)
+    when /\A!/ then shell(text[1..].strip)
+    when /\A#\s*(.+)/m then remember($1.strip)
+    else
+      extra = mentions(text)
+      @agent.ask(text, extra)
+      @agent.save
+    end
+  end
+
+  private
+
+  def banner
+    w = [ UI.width - 2, 70 ].min
+    puts UI.accent("╭#{"─" * (w - 2)}╮")
+    puts "#{UI.accent("│")} #{UI.accent("✻")} #{UI.bold("Welcome to claude-chat")}"
+    puts "#{UI.accent("│")}"
+    puts "#{UI.accent("│")}   #{UI.dim("/help for help · shift+tab to switch modes · esc to interrupt")}"
+    puts "#{UI.accent("│")}"
+    puts "#{UI.accent("│")}   #{UI.dim("cwd:")} #{@agent.cwd}"
+    puts "#{UI.accent("│")}   #{UI.dim("model:")} #{@agent.model}  #{UI.dim("proxy:")} #{proxy_status}"
+    puts UI.accent("╰#{"─" * (w - 2)}╯")
+    puts
+    if @agent.messages.any?
+      puts UI.dim("Resumed a conversation with #{@agent.messages.size} messages. The proxy will start a fresh session for it.")
+      puts
+    end
+  end
+
+  def proxy_status
+    req = Net::HTTP::Get.new(URI.join(BASE, "/health"))
+    req["x-api-key"] = PASSWORD unless PASSWORD.empty?
+    res = Net::HTTP.start(BASE.host, BASE.port, use_ssl: BASE.scheme == "https", open_timeout: 2, read_timeout: 5) { |h| h.request(req) }
+    v = JSON.parse(res.body)["version"]
+    UI.green("up") + (v ? UI.dim(" (Claude Code #{v.split.first})") : "")
+  rescue StandardError
+    UI.red("not reachable at #{BASE} (start ./claude-proxy)")
+  end
+
+  def status_line
+    mode = case @agent.mode
+    when "accept-edits" then UI.blue("⏵⏵ accept edits on")
+    when "plan" then UI.c("38;5;73", "⏸ plan mode on")
+    when "bypass" then UI.red("⏵⏵ bypass permissions on")
+    else UI.dim("? for shortcuts")
+    end
+    bits = [ @agent.model.delete_prefix("claude-") ]
+    bits << "thinking" if @agent.thinking
+    bits << "effort #{@agent.effort}" if @agent.effort
+    bits << "ctx #{@agent.fmt(@agent.context_tokens)}" if @agent.context_tokens.positive?
+    dir = @agent.cwd.sub(Dir.home, "~")
+    "  #{mode}#{UI.dim("  ·  #{bits.join(" · ")}  ·  #{dir}")}"
+  end
+
+  def read_input
+    rule = UI.dim("─" * (UI.width - 1))
+    puts rule
+    line = Reline.readmultiline("#{UI.accent(">")} ", true) { |input| !input.chomp.end_with?("\\") }
+    puts rule.sub(/\A/, "\e[0m")
+    puts status_line
+    puts
+    return quit if line.nil?
+
+    @last_interrupt = nil
+    if line.start_with?("\u0001mode")
+      cycle_mode
+      return nil
+    end
+    return help if line.strip == "?"
+
+    line.gsub(/\\\n/, "\n")
+  rescue Interrupt
+    puts
+    if @last_interrupt && Time.now - @last_interrupt < 2
+      quit
+    else
+      @last_interrupt = Time.now
+      puts UI.dim("  Press ctrl-c again to exit.")
+    end
+    nil
+  end
+
+  def quit
+    @agent.save
+    puts UI.dim("Bye.")
+    throw :quit
+  end
+
+  # shift+tab cycles modes, as in Claude Code: it ends the read with a marker
+  # and the typed text comes back as the next input's starting point.
+  def install_keys
+    pending = nil
+    Reline::LineEditor.define_method(:claude_chat_cycle_mode) do |_key|
+      pending = whole_buffer
+      @buffer_of_lines = [ "\u0001mode" ]
+      @line_index = 0
+      @byte_pointer = 0
+      finish
+    end
+    bindings = Reline.core.config.instance_variable_get(:@additional_key_bindings)
+    %i[emacs vi_insert].each { |k| bindings[k]&.add("\e[Z".bytes, :claude_chat_cycle_mode) } if bindings
+    Reline.pre_input_hook = lambda do
+      next unless pending && !pending.empty?
+
+      Reline.insert_text(pending)
+      pending = nil
+    end
+    Reline.completion_append_character = nil
+    Reline.completion_proc = lambda do |word|
+      if word.start_with?("/") then COMMANDS.keys.grep(/\A#{Regexp.escape(word)}/)
+      elsif word.start_with?("@") then path_candidates(word[1..]).map { |p| "@#{p}" }
+      else []
+      end
+    end
+  rescue StandardError
+    nil
+  end
+
+  def path_candidates(prefix)
+    base = File.expand_path(prefix.to_s, @agent.cwd)
+    dir, part = prefix.end_with?("/") || prefix.empty? ? [ prefix, "" ] : [ File.dirname(prefix) == "." && !prefix.start_with?("./") ? "" : "#{File.dirname(prefix)}/", File.basename(prefix) ]
+    full_dir = File.expand_path(dir.empty? ? "." : dir, @agent.cwd)
+    return [] unless File.directory?(full_dir)
+
+    Dir.children(full_dir).select { |f| f.start_with?(part) && !(f.start_with?(".") && !part.start_with?(".")) }.sort.first(50).map do |f|
+      path = "#{dir}#{f}"
+      File.directory?(File.join(full_dir, f)) ? "#{path}/" : path
+    end
+  rescue StandardError
+    base && []
+  end
+
+  def cycle_mode
+    @agent.mode = MODES[(MODES.index(@agent.mode).to_i + 1) % MODES.size]
+    print "\e[3A\e[K"
+    puts status_line
+    puts
+  end
+
+  # @path mentions: the file's contents go along with the prompt.
+  def mentions(text)
+    text.scan(/(?<![\w@])@(\S+)/).flatten.uniq.filter_map do |ref|
+      path = File.expand_path(ref.sub(/[,.;:!?)]+\z/, ""), @agent.cwd)
+      if File.file?(path) && File.size(path) < 256_000
+        body = File.read(path).scrub
+        next if body.include?("\0")
+
+        @agent.tools.mark_read(path)
+        UI.tool_line("Read", @agent.tools.rel(path))
+        UI.result("Read #{UI.bold(body.lines.size)} lines")
+        { type: "text", text: "Contents of #{path} (mentioned by the user):\n\n#{body.lines.each_with_index.map { |l, i| format("%6d\t%s", i + 1, l) }.join}" }
+      elsif File.directory?(path)
+        entries = Dir.children(path).sort.first(200)
+        UI.tool_line("List", @agent.tools.rel(path))
+        UI.result("Listed #{UI.bold(entries.size)} entries")
+        { type: "text", text: "Contents of directory #{path}:\n#{entries.join("\n")}" }
+      end
+    end.tap { |l| puts if l.any? }
+  end
+
+  # !command runs in the shell here, and its output goes along with the next
+  # prompt.
+  def shell(cmd)
+    return if cmd.empty?
+
+    out = +""
+    begin
+      Esc.watch do
+        IO.popen([ "bash", "-c", cmd ], chdir: @agent.cwd, err: %i[child out], in: File::NULL) do |io|
+          io.each_line do |l|
+            print "  #{l}"
+            out << l
+          end
+        end
+      end
+    rescue Interrupt
+      puts UI.red("  ⎿  Interrupted")
+    end
+    status = $?&.exitstatus
+    puts UI.dim("  ⎿  exit #{status}") unless status.to_i.zero?
+    puts
+    note = "<bash-input>#{cmd}</bash-input>\n<bash-output>#{out[0, MAX_TOOL_OUTPUT]}</bash-output>"
+    @agent.carry = [ @agent.carry, "The user ran a command in the terminal:\n#{note}" ].compact.join("\n\n")
+  end
+
+  # "# note" saves a line to ./CLAUDE.md.
+  def remember(note)
+    path = File.join(@agent.cwd, "CLAUDE.md")
+    File.open(path, "a") { |f| f.puts("- #{note}") }
+    puts UI.dim("  ⎿  Saved to #{path}. It applies from the next conversation (/clear).")
+    puts
+  end
+
+  def command(line)
+    name, arg = line.split(/\s+/, 2)
+    arg = arg.to_s.strip
+    case name
+    when "/help", "/?" then help
+    when "/exit", "/quit", "/q" then quit
+    when "/clear", "/new", "/reset"
+      @agent.save
+      @agent.reset
+      puts UI.dim("  ⎿  Started a new conversation.")
+    when "/compact" then compact(arg)
+    when "/model"
+      if arg.empty? then puts UI.dim("  ⎿  #{@agent.model}  (aliases: #{ALIASES.map { |k, v| "#{k} = #{v}" }.join(", ")})")
+      else
+        @agent.model = ALIASES.fetch(arg, arg)
+        puts UI.dim("  ⎿  Model set to #{@agent.model}")
+      end
+    when "/mode"
+      if arg.empty? then cycle_mode
+      elsif MODES.include?(arg) then @agent.mode = arg
+      else puts UI.red("  ⎿  Modes: #{MODES.join(", ")}")
+      end
+      puts UI.dim("  ⎿  Mode: #{@agent.mode}") unless arg.empty?
+    when "/thinking"
+      @agent.thinking = arg.empty? ? !@agent.thinking : arg == "on"
+      puts UI.dim("  ⎿  Thinking #{@agent.thinking ? "on" : "off"}")
+    when "/effort"
+      if arg.empty? || arg == "off" then @agent.effort = nil
+      elsif EFFORTS.include?(arg) then @agent.effort = arg
+      else return puts(UI.red("  ⎿  Effort is one of: #{EFFORTS.join(", ")}, off"))
+      end
+      puts UI.dim("  ⎿  Effort: #{@agent.effort || "default"}")
+    when "/todos"
+      UI.result(@agent.tools.todo_lines)
+    when "/cost"
+      puts UI.dim("  ⎿  #{@agent.usage["requests"]} requests · #{@agent.usage_line} · context now #{@agent.fmt(@agent.context_tokens)} tokens")
+      puts UI.dim("     Billed to your Claude login through the proxy, not per token.")
+    when "/context"
+      files = @agent.send(:memory_files)
+      puts UI.dim("  ⎿  System prompt: #{@agent.system_prompt.size} characters · #{@agent.messages.size} messages · context #{@agent.fmt(@agent.context_tokens)} tokens")
+      puts UI.dim("     Memory files: #{files.empty? ? "none" : files.join(", ")}")
+    when "/init"
+      @agent.ask("Look through this project and write a CLAUDE.md file at its root for future coding sessions: how to build, run and test it, how the code is laid out, " \
+                 "and conventions that aren't obvious from the code. Keep it short and specific. If one exists, improve it instead.")
+      @agent.save
+    when "/memory"
+      path = File.join(@agent.cwd, "CLAUDE.md")
+      system(ENV.fetch("VISUAL", ENV.fetch("EDITOR", "nano")), path)
+      puts UI.dim("  ⎿  Memory files apply from the next conversation (/clear).")
+    when "/resume" then resume
+    when "/permissions"
+      puts UI.dim("  ⎿  Mode: #{@agent.mode}. Reads and searches never ask.")
+      puts UI.dim("     Commands allowed this session: #{@agent.tools.allowed_prefixes.empty? ? "none" : @agent.tools.allowed_prefixes.join(", ")}")
+    else
+      puts UI.red("  ⎿  Unknown command #{name}. Try /help.")
+    end
+    puts
+  end
+
+  def help
+    puts UI.bold("Commands")
+    COMMANDS.each { |k, v| puts "  #{UI.accent(k.ljust(13))} #{v}" }
+    puts
+    puts UI.bold("Input")
+    [ [ "@path", "include a file or directory (tab completes)" ], [ "!command", "run a shell command; its output goes with your next prompt" ],
+      [ "# note", "save a note to ./CLAUDE.md" ], [ "\\ + enter", "new line" ] ].each { |k, v| puts "  #{UI.accent(k.ljust(13))} #{v}" }
+    puts
+    puts UI.bold("Keys")
+    [ [ "shift+tab", "cycle modes: default → accept-edits → plan → bypass" ], [ "esc", "interrupt Claude" ], [ "ctrl-c", "clear input; twice to exit" ],
+      [ "ctrl-d", "exit" ], [ "up / down", "earlier prompts" ] ].each { |k, v| puts "  #{UI.accent(k.ljust(13))} #{v}" }
+    puts
+    puts UI.bold("Modes")
+    puts "  #{UI.accent("default".ljust(13))} ask before every edit and command"
+    puts "  #{UI.accent("accept-edits".ljust(13))} edit files without asking; still ask for commands"
+    puts "  #{UI.accent("plan".ljust(13))} research only, then present a plan for approval"
+    puts "  #{UI.accent("bypass".ljust(13))} never ask #{UI.red("(Claude can run any command)")}"
+    puts
+    nil
+  end
+
+  def compact(focus)
+    return puts(UI.dim("  ⎿  Nothing to compact.")) if @agent.messages.empty?
+
+    SPINNER.start("Compacting…")
+    transcript = @agent.messages.map do |m|
+      role = m[:role] || m["role"]
+      body = Array(m[:content] || m["content"]).map do |b|
+        b = b.transform_keys(&:to_s)
+        case b["type"]
+        when "text" then b["text"]
+        when "tool_use" then "[tool call #{b["name"]}: #{JSON.generate(b["input"])[0, 500]}]"
+        when "tool_result" then "[tool result: #{Array(b["content"]).map { |c| c.is_a?(Hash) ? c["text"] || c[:text] : c }.join[0, 1500]}]"
+        end
+      end.compact.join("\n")
+      "## #{role}\n#{body}"
+    end.join("\n\n")
+    summary = Esc.watch do
+      @agent.complete([ { role: "user", content: "#{transcript}\n\n---\nSummarize the conversation above.#{" Focus on: #{focus}" unless focus.empty?}" } ],
+                      "You write handoff summaries of coding sessions so the work can continue in a fresh context. Cover: the user's requests and intent, " \
+                      "decisions made, files touched and why (with paths), current state of the work, errors hit and how they were fixed, and the next step. Be specific and complete but tight.")
+    end
+    SPINNER.reset
+    todos = @agent.tools.todos
+    @agent.save
+    @agent.reset
+    @agent.tools.todos = todos
+    @agent.carry = "This conversation continues from an earlier one that was compacted. Summary of it:\n\n#{summary}"
+    puts UI.dim("  ⎿  Compacted. The summary goes with your next message:")
+    UI.result(UI.preview(summary, 8))
+  rescue Interrupt
+    SPINNER.reset
+    puts UI.red("  ⎿  Compacting stopped")
+  rescue ApiError, SystemCallError => e
+    SPINNER.reset
+    puts UI.red("  ⎿  #{e.message}")
+  end
+
+  def resume
+    sessions = App.sessions_for(@agent.cwd).first(9)
+    return puts(UI.dim("  ⎿  No earlier conversations in this directory.")) if sessions.empty?
+
+    options = sessions.map { |s| "#{Time.parse(s["updated_at"]).strftime("%b %-d %H:%M")}  #{s["title"]}  #{UI.dim("(#{s["messages"].size} messages)")}" }
+    choice = UI.choose(options)
+    return unless choice
+
+    @agent.save
+    @agent.load(sessions[choice])
+    puts UI.dim("  ⎿  Resumed: #{sessions[choice]["title"]}")
+  end
+
+  def load_history
+    File.readlines(HISTORY_FILE, chomp: true).last(1000).each { |l| Reline::HISTORY << l.gsub("\\n", "\n") } if File.exist?(HISTORY_FILE)
+  rescue StandardError
+    nil
+  end
+
+  def save_history
+    FileUtils.mkdir_p(STATE_DIR)
+    lines = Reline::HISTORY.to_a.reject { |l| l.start_with?("\u0001") }.last(1000)
+    File.write(HISTORY_FILE, lines.map { |l| l.gsub("\n", "\\n") }.join("\n") + "\n")
+  rescue StandardError
+    nil
+  end
+
+  def self.sessions_for(cwd)
+    Dir.glob(File.join(SESSIONS_DIR, "*.json")).filter_map { |f| JSON.parse(File.read(f)) rescue nil }
+       .select { |s| s["cwd"] == cwd && s["messages"].is_a?(Array) }.sort_by { |s| s["updated_at"].to_s }.reverse
+  end
+end
+
+# -------------------------------------------------------------------- main
+
+options = { model: ENV.fetch("CLAUDE_CHAT_MODEL", "claude-opus-5-5"), mode: "default" }
+args = ARGV.dup
+prompt = nil
+until args.empty?
+  a = args.shift
+  case a
+  when "-m", "--model" then options[:model] = ALIASES.fetch(args.first.to_s, args.shift.to_s)
+  when "-c", "--continue" then options[:continue] = true
+  when "-r", "--resume" then options[:resume] = true
+  when "-p", "--print" then prompt = args.shift.to_s
+  when "--mode"
+    options[:mode] = args.shift.to_s
+    abort "Modes: #{MODES.join(", ")}" unless MODES.include?(options[:mode])
+  when "-h", "--help"
+    puts File.read(__FILE__)[/^# claude-chat:.*?(?=^require)/m].gsub(/^# ?/, "")
+    exit
+  else
+    abort "Unknown option #{a}. Try --help." if a.start_with?("-")
+    prompt = [ prompt, a, *args ].compact.join(" ")
+    args.clear
+  end
+end
+prompt = $stdin.read if prompt.nil? && !$stdin.tty?
+
+agent = Agent.new(model: options[:model], cwd: Dir.pwd, mode: options[:mode])
+if options[:continue] || options[:resume]
+  sessions = App.sessions_for(Dir.pwd)
+  if sessions.empty?
+    warn UI.dim("No earlier conversations in #{Dir.pwd}.")
+  elsif options[:continue]
+    agent.load(sessions.first)
+  else
+    puts "Resume which conversation?"
+    choice = UI.choose(sessions.first(9).map { |s| "#{Time.parse(s["updated_at"]).strftime("%b %-d %H:%M")}  #{s["title"]}" })
+    agent.load(sessions[choice]) if choice
+    puts
+  end
+end
+
+if prompt && !prompt.strip.empty?
+  agent.ask(prompt.strip)
+  agent.save
+else
+  App.new(agent).run
+end

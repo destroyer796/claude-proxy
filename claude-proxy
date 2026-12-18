@@ -1,0 +1,926 @@
+#!/usr/bin/env ruby
+# A local Messages API for trying things out, answered by Claude Code (`claude
+# -p`) on your Claude login. Point any Anthropic SDK at it (base URL
+# http://127.0.0.1:8789) and it speaks the API itself. Run `bundle install`
+# once, then `./claude-proxy`.
+#
+# - Tools are real tool calls. Each conversation runs in its own Claude Code
+#   process that sees the caller's tools through an MCP server this proxy
+#   serves at /mcp/<session>. When Claude calls one, the response stops with
+#   stop_reason "tool_use"; the process waits, and the caller's next request
+#   (the same messages plus the tool_result) feeds the result into that call.
+# - A follow-up request that repeats the conversation so far plus a new user
+#   message goes to the same process, so the history stays native. Without
+#   one (a new proxy, a session past CLAUDE_PROXY_SESSION_TTL, or history the
+#   caller wrote) the earlier turns are written out as text.
+# - stream: true streams the API's own events. thinking, output_config.effort,
+#   output_config.format (JSON schema), max_tokens, images and documents,
+#   tool_choice and the web_search/web_fetch server tools are honoured;
+#   temperature, top_p, top_k and stop_sequences are ignored. tool_choice is
+#   asked for in the system prompt, not enforced. Models that think on their
+#   own still do with thinking off (the blocks are hidden but count toward
+#   max_tokens), and Claude Code adds its environment note and the account's
+#   organization instructions to every conversation.
+# - More than one Claude account: account 1 is Claude Code's own login, and
+#   CLAUDE_CODE_OAUTH_TOKEN_2, _3… (tokens from `claude setup-token`) or
+#   CLAUDE_PROXY_CONFIG_DIR_2, _3… (a folder logged in with
+#   `CLAUDE_CONFIG_DIR=<folder> claude /login`) add more; settings can go in a
+#   .env file beside this script. By default each new conversation goes to the
+#   account with the most room left (see Accounts). `./claude-proxy accounts`
+#   shows them, `./claude-proxy use 2` (or 1, or auto) switches the running
+#   proxy, and a request can name one with an x-claude-account header.
+require "bundler/setup" if File.exist?(File.expand_path("Gemfile", __dir__))
+require "digest"
+require "fileutils"
+require "json"
+require "open3"
+require "securerandom"
+require "time"
+require "tmpdir"
+require "rack"
+require "rackup"
+
+# KEY=value lines from .env beside this script; variables already set win.
+env_file = File.expand_path(".env", __dir__)
+if File.file?(env_file)
+  File.foreach(env_file) do |line|
+    next unless line =~ /\A\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*?)\s*\z/
+
+    key = Regexp.last_match(1)
+    value = Regexp.last_match(2)
+    value = value[1..-2] if value.size >= 2 && value[0] == value[-1] && [ '"', "'" ].include?(value[0])
+    ENV[key] ||= value
+  end
+end
+
+HOST = ENV.fetch("CLAUDE_PROXY_BIND", "127.0.0.1")
+PORT = Integer(ENV.fetch("CLAUDE_PROXY_LISTEN_PORT", 8789))
+THREADS = Integer(ENV.fetch("CLAUDE_PROXY_THREADS", 64))
+SESSION_TTL = Integer(ENV.fetch("CLAUDE_PROXY_SESSION_TTL", 900))
+MAX_SESSIONS = Integer(ENV.fetch("CLAUDE_PROXY_MAX_SESSIONS", 16))
+TURN_TIMEOUT = 600
+MAX_BODY = 32 * 1024 * 1024
+PASSWORD = ENV["CLAUDE_PROXY_PASSWORD"].to_s
+TOOL_PREFIX = "mcp__tools__"
+SERVER_TOOLS = { "web_search" => "WebSearch", "web_fetch" => "WebFetch" }.freeze
+LOGIN_FAILED = %r{invalid api key|please run /login|not logged in|oauth token (has )?(expired|revoked|invalid)|invalid bearer token|authentication_error}i
+IGNORED = %w[temperature top_p top_k stop_sequences].freeze
+
+# `./claude-proxy accounts` shows the running proxy's accounts and
+# `./claude-proxy use <account|auto>` switches it.
+if %w[accounts use].include?(ARGV[0])
+  require "net/http"
+  host = %w[0.0.0.0 ::].include?(HOST) ? "127.0.0.1" : HOST
+  begin
+    headers = { "content-type" => "application/json" }
+    headers["x-api-key"] = PASSWORD unless PASSWORD.empty?
+    http = Net::HTTP.new(host, PORT)
+    res = if ARGV[0] == "use"
+      abort "Usage: ./claude-proxy use <account|auto>" unless ARGV[1]
+      http.post("/accounts", JSON.generate(use: ARGV[1]), headers)
+    else
+      http.get("/accounts", headers)
+    end
+    data = JSON.parse(res.body)
+    abort data.dig("error", "message").to_s unless res.is_a?(Net::HTTPSuccess)
+  rescue Errno::ECONNREFUSED
+    abort "No claude-proxy is running on #{host}:#{PORT}."
+  end
+
+  nxt = data["next_account"]
+  puts data["account_mode"] == "auto" ? "Mode: auto. New conversations go to the account with the most room (now #{nxt})." : "Mode: account #{nxt} for everything. `./claude-proxy use auto` to undo."
+  data["accounts"].each do |a|
+    windows = a["windows"].to_h.map do |name, w|
+      at = Time.at(w["resets_at"].to_i)
+      "#{{ "five_hour" => "5h", "seven_day" => "week" }.fetch(name, name)} #{(w["utilization"].to_f * 100).round}% (resets #{at.strftime(at - Time.now < 86_400 ? "%H:%M" : "%a %H:%M")})"
+    end
+    usage = windows.empty? ? "usage unknown until its first call" : "#{windows.join(", ")}, as of #{Time.parse(a["seen_at"]).localtime.strftime("%H:%M")}"
+    notes = [ "#{a["served"]} calls" ]
+    notes << "unavailable until #{Time.parse(a["limited_until"]).localtime.strftime("%a %H:%M")}" if a["limited_until"]
+    notes << a["error"] if a["error"]
+    puts "#{a["name"] == nxt ? "▸" : " "} #{a["name"]}  #{a["login"]}: #{usage} · #{notes.join(" · ")}"
+  end
+  exit
+end
+
+if PASSWORD.empty? && !%w[127.0.0.1 localhost ::1].include?(HOST)
+  abort "claude-proxy needs CLAUDE_PROXY_PASSWORD to listen on #{HOST}"
+end
+abort "claude-proxy needs Claude Code: https://claude.com/claude-code" unless system("command -v claude > /dev/null 2>&1")
+
+class ProxyError < StandardError
+  attr_reader :status, :type
+
+  def initialize(status, type, message)
+    super(message)
+    @status = status
+    @type = type
+  end
+end
+
+# The account couldn't answer (rate limited or logged out) before any of the
+# reply was sent, so the call can move to another account.
+class AccountUnavailable < ProxyError; end
+
+# The Claude accounts conversations run on. In auto mode a new conversation
+# goes to the account with the most room: the one whose fuller window (5-hour
+# or weekly, a window past its reset counting as empty) is lowest, as Claude
+# Code last reported it, staying on the last one used when they tie. An
+# account not heard from yet counts as empty, so each gets tried; a window's
+# use only grows until it resets, so old numbers are a floor. A conversation
+# stays on the account it started on unless that one becomes unavailable or
+# the mode pins another. An account that is rate limited, or whose login
+# fails, sits out until its window resets (or an hour).
+module Accounts
+  module_function
+
+  LIMITED_FOR = 300
+  LOGIN_FAILED_FOR = 3600
+  LIST = { "1" => {} }.merge((2..9).filter_map do |n|
+    token = ENV["CLAUDE_CODE_OAUTH_TOKEN_#{n}"].to_s
+    dir = ENV["CLAUDE_PROXY_CONFIG_DIR_#{n}"].to_s
+    next if token.empty? && dir.empty?
+
+    [ n.to_s, token.empty? ? { "CLAUDE_CONFIG_DIR" => File.expand_path(dir), "CLAUDE_CODE_OAUTH_TOKEN" => nil } : { "CLAUDE_CODE_OAUTH_TOKEN" => token } ]
+  end.to_h).freeze
+  NAMES = LIST.keys.freeze
+  @state = NAMES.to_h { |n| [ n, { served: 0, windows: {}, seen_at: nil, limited_until: nil, error: nil } ] }
+  @mode = ENV.fetch("CLAUDE_PROXY_ACCOUNT", "auto")
+  abort "CLAUDE_PROXY_ACCOUNT is auto or one of #{NAMES.join(", ")}" unless @mode == "auto" || NAMES.include?(@mode)
+  @last = NAMES.first
+  @lock = Mutex.new
+
+  def env(name)
+    LIST.fetch(name)
+  end
+
+  def login(name)
+    vars = LIST.fetch(name)
+    if vars["CLAUDE_CONFIG_DIR"] then "login in #{vars["CLAUDE_CONFIG_DIR"]}"
+    elsif vars["CLAUDE_CODE_OAUTH_TOKEN"] then "token"
+    else ENV["CLAUDE_CODE_OAUTH_TOKEN"].to_s.empty? ? "Claude Code login" : "token"
+    end
+  end
+
+  def use(choice)
+    choice = choice.to_s.strip
+    raise ProxyError.new(400, "invalid_request_error", "account: use auto or one of #{NAMES.join(", ")}") unless choice == "auto" || NAMES.include?(choice)
+
+    @lock.synchronize { @mode = choice }
+    $stdout.puts "account mode: #{choice}"
+  end
+
+  def check(requested)
+    return nil if requested.to_s.empty?
+    raise ProxyError.new(400, "invalid_request_error", "x-claude-account: no account #{requested} (accounts: #{NAMES.join(", ")})") unless NAMES.include?(requested)
+
+    requested
+  end
+
+  # The account a new conversation starts on.
+  def pick(requested)
+    return requested if requested
+
+    @lock.synchronize do
+      next @mode unless @mode == "auto"
+
+      @last = best(Time.now)
+    end
+  end
+
+  # Whether a conversation already on this account should stay there.
+  def keep?(name, requested)
+    @lock.synchronize do
+      want = requested || (@mode == "auto" ? nil : @mode)
+      want ? want == name : !limited?(name, Time.now)
+    end
+  end
+
+  # Another account for a call whose own account couldn't answer, in auto
+  # mode only.
+  def fallback(name, requested)
+    return nil if requested
+
+    @lock.synchronize do
+      next nil unless @mode == "auto"
+
+      now = Time.now
+      (NAMES - [ name ]).reject { |n| limited?(n, now) }.min_by { |n| pressure(n, now) }
+    end
+  end
+
+  # What Claude Code's rate_limit_event says about the account's plan.
+  def record(name, info)
+    @lock.synchronize do
+      s = @state[name]
+      s[:windows] = info["unifiedWindows"].to_h.transform_values { |w| { utilization: w["utilization"].to_f, resets_at: w["resetsAt"].to_i } } if info["unifiedWindows"]
+      s[:seen_at] = Time.now
+      s[:error] = nil
+      s[:limited_until] = limited_until(s[:windows], Time.now) if info["status"] == "rejected"
+    end
+  end
+
+  def unavailable(name, status, message)
+    @lock.synchronize do
+      s = @state[name]
+      s[:error] = message.to_s[0, 200]
+      s[:limited_until] = status == 429 ? limited_until(s[:windows], Time.now) : Time.now + LOGIN_FAILED_FOR
+    end
+    $stdout.puts "account #{name} unavailable: #{message.to_s[0, 200]}"
+  end
+
+  def served(name)
+    @lock.synchronize { @state[name][:served] += 1 }
+  end
+
+  def health
+    @lock.synchronize do
+      now = Time.now
+      {
+        account_mode: @mode,
+        next_account: @mode == "auto" ? best(now) : @mode,
+        accounts: NAMES.map do |n|
+          s = @state[n]
+          { name: n, login: login(n), pressure: pressure(n, now).round(3), windows: s[:windows], seen_at: s[:seen_at]&.utc&.iso8601,
+            limited_until: (s[:limited_until].utc.iso8601 if limited?(n, now)), error: s[:error], served: s[:served] }.compact
+        end
+      }
+    end
+  end
+
+  # Call with the lock held.
+  def best(now)
+    open = NAMES.reject { |n| limited?(n, now) }
+    open = NAMES if open.empty?
+    open.min_by { |n| [ pressure(n, now), n == @last ? 0 : 1 ] }
+  end
+
+  def pressure(name, now)
+    return 1.0 if limited?(name, now)
+
+    @state[name][:windows].values.map { |w| w[:resets_at] > now.to_i ? w[:utilization] : 0.0 }.max || 0.0
+  end
+
+  def limited?(name, now)
+    until_at = @state[name][:limited_until]
+    until_at && until_at > now
+  end
+
+  # Until the full window resets, or a few minutes when Claude Code didn't say.
+  def limited_until(windows, now)
+    full = windows.values.select { |w| w[:utilization] >= 1 && w[:resets_at] > now.to_i }
+    full.any? ? Time.at(full.map { |w| w[:resets_at] }.max) : now + LIMITED_FOR
+  end
+end
+
+# One Claude Code process: one conversation, kept between requests.
+class Session
+  # Claude Code attaches files named by @path in the last text block of a
+  # user turn, so that block is always this one and never the caller's text.
+  END_OF_INPUT = { "type" => "text", "text" => "(End of input.)" }.freeze
+
+  attr_reader :id, :config, :pending, :account
+  attr_accessor :key, :touched_at, :result
+
+  def initialize(config, account)
+    @id = SecureRandom.uuid
+    @config = config
+    @account = account
+    @events = Queue.new
+    @results = {}
+    @pending = []
+    @closed = false
+    @lock = Mutex.new
+    @cond = ConditionVariable.new
+    @touched_at = Time.now
+    @dir = Dir.mktmpdir("claude-proxy")
+    @stdin, stdout, stderr, @wait = Open3.popen3(env, *args, chdir: @dir)
+    @err = Thread.new { stderr.read rescue "" }
+    Thread.new do
+      stdout.each_line { |line| (event = JSON.parse(line) rescue nil) && @events << event }
+      @events << { "type" => "eof" }
+    end
+  end
+
+  def say(content)
+    @pending = []
+    @stdin.puts(JSON.generate(type: "user", message: { role: "user", content: content + [ END_OF_INPUT ] }))
+    @stdin.flush
+  rescue Errno::EPIPE, IOError
+    raise ProxyError.new(500, "api_error", failure)
+  end
+
+  def pending=(ids)
+    @lock.synchronize { @pending = ids }
+  end
+
+  # Results from the caller for the tool calls the process is waiting on.
+  def resolve(results)
+    @lock.synchronize do
+      @results.merge!(results)
+      @pending = []
+      @cond.broadcast
+    end
+  end
+
+  # Called from the MCP request Claude Code makes for a tool call.
+  def await(tool_use_id)
+    @lock.synchronize do
+      deadline = Time.now + SESSION_TTL
+      @cond.wait(@lock, deadline - Time.now) until @closed || @results.key?(tool_use_id) || Time.now >= deadline
+      @results.delete(tool_use_id)
+    end
+  end
+
+  def pop
+    @events.pop(timeout: TURN_TIMEOUT)
+  end
+
+  def alive?
+    !@closed && @wait.alive?
+  end
+
+  def failure
+    @wait.join(2)
+    text = @err.join(2) && @err.value.to_s.strip
+    text.to_s.empty? ? "claude exited" : text[0, 500]
+  end
+
+  def close
+    @lock.synchronize do
+      return if @closed
+
+      @closed = true
+      @cond.broadcast
+    end
+    @stdin.close unless @stdin.closed?
+    Process.kill("TERM", @wait.pid) if @wait.alive?
+    @wait.join(5)
+  rescue Errno::ESRCH, IOError
+    nil
+  ensure
+    FileUtils.rm_rf(@dir)
+  end
+
+  private
+
+  def env
+    vars = { "ANTHROPIC_API_KEY" => nil, "ANTHROPIC_BASE_URL" => nil, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" => "1",
+             "ENABLE_TOOL_SEARCH" => "false", "MCP_TOOL_TIMEOUT" => ((SESSION_TTL + 60) * 1000).to_s }
+    vars["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = @config[:max_tokens].to_s if @config[:max_tokens]
+    vars["MAX_THINKING_TOKENS"] = @config[:thinking]["budget_tokens"].to_s if @config[:thinking].to_h["budget_tokens"]
+    vars.merge(Accounts.env(@account))
+  end
+
+  def args
+    allowed = @config[:server_tools].dup
+    list = [ "claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+             "--model", @config[:model], "--tools", @config[:server_tools].join(","), "--strict-mcp-config", "--setting-sources", "",
+             "--settings", JSON.generate(settings), "--disable-slash-commands", "--no-session-persistence", "--system-prompt", @config[:system] ]
+    if @config[:tools].any?
+      list += [ "--mcp-config", JSON.generate(mcpServers: { tools: { type: "http", url: "http://127.0.0.1:#{PORT}/mcp/#{@id}", headers: mcp_headers } }) ]
+      allowed << "mcp__tools"
+    end
+    list += [ "--allowedTools", allowed.join(",") ] if allowed.any?
+    list += [ "--json-schema", JSON.generate(@config[:schema]) ] if @config[:schema]
+    list += [ "--effort", @config[:effort] ] if @config[:effort]
+    list
+  end
+
+  def settings
+    thinking = @config[:thinking].to_h
+    on = %w[enabled adaptive].include?(thinking["type"])
+    { alwaysThinkingEnabled: on, showThinkingSummaries: on && thinking["display"] != "omitted" }
+  end
+
+  def mcp_headers
+    PASSWORD.empty? ? {} : { "x-api-key" => PASSWORD }
+  end
+end
+
+# Sessions waiting for their next request, found by the conversation so far.
+module Sessions
+  module_function
+
+  @all = {}
+  @parked = {}
+  @lock = Mutex.new
+
+  def add(session)
+    @lock.synchronize { @all[session.id] = session }
+    trim
+  end
+
+  def find(id)
+    @lock.synchronize { @all[id] }
+  end
+
+  # Takes the session whose conversation is exactly these messages.
+  def claim(key)
+    session = @lock.synchronize { @parked.delete(key) }
+    return session if session&.alive?
+
+    drop(session) if session
+    nil
+  end
+
+  def park(session, key)
+    session.key = key
+    session.touched_at = Time.now
+    old = @lock.synchronize { @parked.delete(key).tap { @parked[key] = session } }
+    drop(old) if old && old != session
+  end
+
+  def drop(session)
+    @lock.synchronize do
+      @all.delete(session.id)
+      @parked.delete(session.key) if @parked[session.key] == session
+    end
+    session.close
+  end
+
+  def sweep
+    old = @lock.synchronize { @parked.values.select { |s| !s.alive? || Time.now - s.touched_at > SESSION_TTL } }
+    old.each { |s| drop(s) }
+  end
+
+  def trim
+    extra = @lock.synchronize do
+      over = @all.size - MAX_SESSIONS
+      over.positive? ? @parked.values.sort_by(&:touched_at).first(over) : []
+    end
+    extra.each { |s| drop(s) }
+  end
+
+  def count
+    @lock.synchronize { { sessions: @all.size, waiting: @parked.size } }
+  end
+
+  def close_all
+    @lock.synchronize { @all.values.tap { @all.clear && @parked.clear } }.each(&:close)
+  end
+
+  def key(config, messages)
+    Digest::SHA256.hexdigest(JSON.generate([ config, normalize(messages) ]))
+  end
+
+  # What a conversation says, without what callers echo back differently
+  # (thinking, cache_control, citations).
+  def normalize(messages)
+    messages.map do |m|
+      [ m["role"], Convert.blocks(m["content"]).filter_map do |b|
+        case b["type"]
+        when "thinking", "redacted_thinking" then nil
+        when "text" then b["text"].to_s.empty? ? nil : [ "text", b["text"] ]
+        when "tool_use" then [ "tool_use", b["id"], b["name"], b["input"] ]
+        when "tool_result" then [ "tool_result", b["tool_use_id"], normalize([ { "content" => b["content"] } ]), b["is_error"] ? true : false ]
+        else b.except("cache_control", "citations")
+        end
+      end ]
+    end
+  end
+end
+
+# Between Messages API content and what Claude Code and MCP take.
+module Convert
+  module_function
+
+  def blocks(content)
+    content.is_a?(String) ? [ { "type" => "text", "text" => content } ] : Array(content)
+  end
+
+  # Claude Code takes no system messages between turns (opencode sends one
+  # after a tool result when its tool catalog changes), so each one joins the
+  # user turn before it, or the next one when it follows an assistant turn.
+  # The same messages always fold the same way, so session keys still match.
+  def fold_system(messages)
+    out = []
+    waiting = []
+    messages.each do |m|
+      next out << m unless m.is_a?(Hash)
+
+      if m["role"] == "system"
+        text = blocks(m["content"]).filter_map { |b| b["text"] if b["type"] == "text" && !b["text"].to_s.empty? }.join("\n\n")
+        next if text.empty?
+
+        note = { "type" => "text", "text" => "<system-reminder>\n#{text}\n</system-reminder>" }
+        if out.last.is_a?(Hash) && out.last["role"] == "user"
+          out[-1] = out.last.merge("content" => blocks(out.last["content"]) + [ note ])
+        else
+          waiting << note
+        end
+      elsif m["role"] == "user" && waiting.any?
+        out << m.merge("content" => waiting + blocks(m["content"]))
+        waiting = []
+      else
+        out << m
+      end
+    end
+    out << { "role" => "user", "content" => waiting } if waiting.any?
+    out
+  end
+
+  def user_content(message)
+    blocks(message["content"]).filter_map do |b|
+      case b["type"]
+      when "text" then b["text"].to_s.empty? ? nil : b.slice("type", "text")
+      when "image", "document" then b.except("cache_control")
+      when "tool_result" then nil
+      else { "type" => "text", "text" => JSON.generate(b) }
+      end
+    end
+  end
+
+  # Claude Code takes only user turns, so a conversation that has no session
+  # yet has its earlier turns written out as text, images kept as images.
+  def first_turn(messages)
+    return user_content(messages.last) if messages.size == 1
+
+    earlier = messages.flat_map do |m|
+      [ { "type" => "text", "text" => "[#{m["role"]}]" } ] + blocks(m["content"]).flat_map do |b|
+        case b["type"]
+        when "tool_use" then [ { "type" => "text", "text" => "Tool call #{b["id"]}: #{b["name"]}(#{JSON.generate(b["input"])})" } ]
+        when "tool_result"
+          [ { "type" => "text", "text" => "Result of #{b["tool_use_id"]}#{" (error)" if b["is_error"]}:" } ] +
+            blocks(b["content"]).filter_map { |c| c["type"] == "image" ? c.except("cache_control") : (c["text"] && { "type" => "text", "text" => c["text"] }) }
+        when "text" then b["text"].to_s.empty? ? [] : [ b.slice("type", "text") ]
+        when "image", "document" then [ b.except("cache_control") ]
+        else []
+        end
+      end
+    end
+    [ { "type" => "text", "text" => "The conversation so far is below, one turn after another. Carry on from its last turn." } ] + earlier
+  end
+
+  def mcp_result(block)
+    content = blocks(block["content"]).filter_map do |c|
+      case c["type"]
+      when "text" then { type: "text", text: c["text"] }
+      when "image"
+        src = c["source"].to_h
+        src["type"] == "base64" ? { type: "image", data: src["data"], mimeType: src["media_type"] } : { type: "text", text: "[image: #{src["url"]}]" }
+      else { type: "text", text: JSON.generate(c) }
+      end
+    end
+    { content: content.empty? ? [ { type: "text", text: "" } ] : content, isError: block["is_error"] ? true : false }
+  end
+end
+
+# Builds a message from stream events, as the SDKs do.
+class Accumulator
+  attr_reader :message
+
+  def initialize
+    @message = nil
+    @json = {}
+  end
+
+  def call(type, data)
+    case type
+    when "message_start" then @message = data["message"].merge("content" => [])
+    when "content_block_start" then @message["content"][data["index"]] = data["content_block"].dup
+    when "content_block_delta"
+      block = @message["content"][data["index"]]
+      delta = data["delta"]
+      case delta["type"]
+      when "text_delta" then block["text"] = block["text"].to_s + delta["text"]
+      when "input_json_delta" then (@json[data["index"]] ||= +"") << delta["partial_json"].to_s
+      when "thinking_delta" then block["thinking"] = block["thinking"].to_s + delta["thinking"]
+      when "signature_delta" then block["signature"] = delta["signature"]
+      when "citations_delta" then (block["citations"] ||= []) << delta["citation"]
+      end
+    when "content_block_stop"
+      json = @json.delete(data["index"])
+      @message["content"][data["index"]]["input"] = json.empty? ? {} : JSON.parse(json) if json
+    when "message_delta"
+      @message.merge!(data["delta"])
+      @message["usage"] = @message["usage"].to_h.merge(data["usage"]) if data["usage"]
+    end
+  end
+end
+
+module ClaudeProxy
+  module_function
+
+  STARTED_AT = Time.now.utc
+  VERSION = `claude --version 2>/dev/null`.strip
+  @stats = { busy: 0, served: 0, failed: 0, resumed: 0 }
+  @lock = Mutex.new
+
+  def call(env)
+    req = Rack::Request.new(env)
+    return json(200, authorized?(req) ? health : { ok: true }) if req.get? && req.path == "/health"
+    return error(401, "authentication_error", "Wrong or missing password") unless authorized?(req)
+    return mcp(req, Regexp.last_match(1)) if req.path =~ %r{\A/mcp/([\w-]+)\z}
+    return accounts(req) if req.path == "/accounts"
+    return error(404, "not_found_error", "Only POST /v1/messages is served") unless req.post? && req.path == "/v1/messages"
+
+    messages(JSON.parse(req.body.read), Accounts.check(req.get_header("HTTP_X_CLAUDE_ACCOUNT")))
+  rescue JSON::ParserError => e
+    error(400, "invalid_request_error", e.message)
+  rescue ProxyError => e
+    error(e.status, e.type, e.message)
+  end
+
+  def authorized?(req)
+    return true if PASSWORD.empty?
+
+    given = req.get_header("HTTP_X_API_KEY") || req.get_header("HTTP_AUTHORIZATION").to_s.delete_prefix("Bearer ")
+    Rack::Utils.secure_compare(given.to_s, PASSWORD)
+  end
+
+  # GET shows the accounts; POST {"use": "2"} (or "auto") switches them.
+  def accounts(req)
+    Accounts.use(JSON.parse(req.body.read)["use"]) if req.post?
+    json(200, Accounts.health)
+  end
+
+  def messages(body, requested)
+    list = Convert.fold_system(Array(body["messages"]))
+    raise ProxyError.new(400, "invalid_request_error", "messages: the last message must be from the user") unless list.last.is_a?(Hash) && list.last["role"] == "user"
+
+    config = config(body)
+    session, resumed = start(config, list, requested)
+    started = Time.now
+    track(busy: 1)
+    # One turn, moved to another account when its own can't answer.
+    run = lambda do |emit|
+      turn(session, emit)
+    rescue AccountUnavailable => e
+      other = Accounts.fallback(session.account, requested) or raise
+      $stdout.puts "moving a call from account #{session.account} to #{other}: #{e.message[0, 120]}"
+      Sessions.drop(session)
+      session = open_session(config, other, Convert.first_turn(list))
+      resumed = false
+      turn(session, emit)
+    end
+    finish = lambda do |message, state, failed|
+      track(busy: -1, failed: failed, resumed: resumed)
+      Accounts.served(session.account)
+      if state == :tools || state == :idle
+        Sessions.park(session, Sessions.key(config, list + [ { "role" => "assistant", "content" => message["content"] } ]))
+      else
+        Sessions.drop(session)
+      end
+      $stdout.puts "#{config[:model]} account #{session.account} #{resumed ? "resumed" : "new"} #{(Time.now - started).round(1)}s #{failed ? "error: #{failed}" : message["stop_reason"]}"
+    end
+
+    if body["stream"]
+      [ 200, { "content-type" => "text/event-stream", "cache-control" => "no-cache" }, Stream.new(run, finish) ]
+    else
+      begin
+        message, state = run.call(nil)
+      rescue ProxyError => e
+        finish.call(nil, :dead, e.message)
+        raise
+      end
+      finish.call(message, state, nil)
+      json(200, message.merge("proxy" => proxy_stats(session, resumed, started)))
+    end
+  end
+
+  # The session to answer with: the one this conversation is already in, or a
+  # new one.
+  def start(config, list, requested)
+    if list.size > 1 && (session = Sessions.claim(Sessions.key(config, list[0...-1])))
+      last = list.last
+      if !Accounts.keep?(session.account, requested)
+        nil # the conversation moves to another account, below
+      elsif session.pending.any?
+        results = Convert.blocks(last["content"]).select { |b| b["type"] == "tool_result" }.to_h { |b| [ b["tool_use_id"], b ] }
+        missing = session.pending - results.keys
+        unless missing.empty?
+          Sessions.park(session, session.key)
+          raise ProxyError.new(400, "invalid_request_error", "messages: no tool_result for #{missing.join(", ")}")
+        end
+        extra = Convert.user_content(last)
+        results[session.pending.last] = results[session.pending.last].merge("content" => Convert.blocks(results[session.pending.last]["content"]) + extra) if extra.any?
+        session.resolve(results.transform_values { |b| Convert.mcp_result(b) })
+        return [ session, true ]
+      elsif Convert.blocks(last["content"]).none? { |b| b["type"] == "tool_result" }
+        session.say(Convert.user_content(last))
+        return [ session, true ]
+      end
+      Sessions.drop(session)
+    end
+
+    [ open_session(config, Accounts.pick(requested), Convert.first_turn(list)), false ]
+  end
+
+  def open_session(config, account, content)
+    session = Session.new(config, account)
+    Sessions.add(session)
+    session.say(content)
+    session
+  end
+
+  def config(body)
+    raise ProxyError.new(400, "invalid_request_error", "model: Field required") if body["model"].to_s.empty?
+
+    tools = []
+    server = []
+    Array(body["tools"]).each do |t|
+      kind = t["type"].to_s.sub(/_\d+\z/, "")
+      if SERVER_TOOLS[kind] then server << SERVER_TOOLS[kind]
+      elsif t["type"].nil? || t["type"] == "custom" then tools << t.slice("name", "description", "input_schema")
+      else raise ProxyError.new(400, "invalid_request_error", "tools: #{t["type"]} is not supported by this proxy")
+      end
+    end
+    choice = body["tool_choice"].to_h
+    tools = [] if choice["type"] == "none"
+    system = Array(body["system"]).map { |b| b.is_a?(Hash) ? b["text"] : b }.join("\n\n")
+    system += "\n\nYou must call #{choice["type"] == "tool" ? "the #{choice["name"]} tool" : "at least one tool"} in your reply." if %w[any tool].include?(choice["type"])
+    system += "\n\nCall at most one tool per reply." if choice["disable_parallel_tool_use"]
+    {
+      model: body["model"], system: system, tools: tools, server_tools: server.uniq, max_tokens: body["max_tokens"],
+      thinking: body["thinking"], effort: body.dig("output_config", "effort"), schema: body.dig("output_config", "format", "schema")
+    }
+  end
+
+  # Reads one turn of Claude Code's output and passes on the API's own stream
+  # events, merged into one message when Claude Code made several calls for
+  # it (a web search, or the structured answer), with the tool names the
+  # caller gave and without what the caller didn't ask for (thinking blocks
+  # unless thinking is on, and text when a JSON schema is asked for).
+  def turn(session, emit)
+    acc = Accumulator.new
+    out = lambda do |type, data|
+      acc.call(type, data)
+      emit&.call(type, data.merge("type" => type))
+    end
+    config = session.config
+    opened = finished = false
+    map = {}
+    index = 0
+    structured = nil
+    json = nil
+    stop = nil
+    shown_tools = false
+
+    loop do
+      event = session.pop or raise ProxyError.new(504, "api_error", "claude took longer than #{TURN_TIMEOUT}s")
+      case event["type"]
+      when "eof"
+        text = session.failure
+        if text.match?(LOGIN_FAILED)
+          Accounts.unavailable(session.account, 401, text)
+          raise AccountUnavailable.new(401, "authentication_error", text) unless opened
+        end
+        raise ProxyError.new(500, "api_error", text)
+      when "rate_limit_event" then Accounts.record(session.account, event["rate_limit_info"].to_h)
+      when "result"
+        session.result = event
+        return [ acc.message, :idle ] if finished
+
+        status = event["api_error_status"].to_i
+        text = event["result"].to_s.empty? ? "claude gave no answer" : event["result"].to_s[0, 500]
+        status = 401 if status.zero? && text.match?(LOGIN_FAILED)
+        type = { 400 => "invalid_request_error", 401 => "authentication_error", 403 => "permission_error", 404 => "not_found_error", 429 => "rate_limit_error", 529 => "overloaded_error" }.fetch(status, "api_error")
+        if [ 401, 403, 429 ].include?(status)
+          Accounts.unavailable(session.account, status, text)
+          raise AccountUnavailable.new(status, type, text) unless opened
+        end
+        raise ProxyError.new(status.positive? ? status : 500, type, text)
+      when "stream_event"
+        next if finished
+
+        e = event["event"]
+        case e["type"]
+        when "message_start"
+          map = {}
+          shown_tools = false
+          out.("message_start", e.slice("message")) unless opened
+          opened = true
+        when "content_block_start"
+          block = e["content_block"]
+          kind = if block["type"] == "tool_use"
+            block["name"].start_with?(TOOL_PREFIX) ? :show : (block["name"] == "StructuredOutput" ? :structured : :hide)
+          elsif block["type"].end_with?("thinking") then %w[enabled adaptive].include?(config[:thinking].to_h["type"]) ? :show : :hide
+          elsif block["type"] == "text" then config[:schema] ? :hide : :show
+          else :hide
+          end
+          if kind == :show
+            block = block.merge("name" => block["name"].delete_prefix(TOOL_PREFIX)) if block["type"] == "tool_use"
+            shown_tools ||= block["type"] == "tool_use"
+            map[e["index"]] = index
+            out.("content_block_start", e.slice("content_block").merge("index" => index, "content_block" => block))
+            index += 1
+          else
+            map[e["index"]] = kind
+            json = +"" if kind == :structured
+          end
+        when "content_block_delta", "content_block_stop"
+          target = map[e["index"]]
+          if target == :structured
+            json << e.dig("delta", "partial_json").to_s if e["type"] == "content_block_delta"
+            structured = (JSON.parse(json) rescue nil) if e["type"] == "content_block_stop"
+          elsif target.is_a?(Integer)
+            out.(e["type"], e.except("type").merge("index" => target))
+          end
+        when "message_delta"
+          reason = e.dig("delta", "stop_reason")
+          next unless shown_tools || structured || !%w[tool_use end_turn].include?(reason) || (reason == "end_turn" && !config[:schema])
+
+          if structured && !shown_tools
+            out.("content_block_start", { "index" => index, "content_block" => { "type" => "text", "text" => "" } })
+            out.("content_block_delta", { "index" => index, "delta" => { "type" => "text_delta", "text" => JSON.generate(structured) } })
+            out.("content_block_stop", { "index" => index })
+            reason = "end_turn"
+          end
+          stop = reason
+          out.("message_delta", e.except("type").merge("delta" => e["delta"].merge("stop_reason" => reason)))
+        when "message_stop"
+          next unless stop
+
+          out.("message_stop", {})
+          finished = true
+          case stop
+          when "tool_use"
+            session.pending = acc.message["content"].select { |b| b["type"] == "tool_use" }.map { |b| b["id"] }
+            return [ acc.message, :tools ]
+          when "end_turn", "stop_sequence" then next
+          else return [ acc.message, :dead ]
+          end
+        end
+      end
+    end
+  end
+
+  # The MCP server each session's Claude Code reaches the caller's tools
+  # through. A tool call waits here for the caller's next request.
+  def mcp(req, id)
+    session = Sessions.find(id)
+    return [ 404, {}, [] ] unless session
+    return [ 405, { "allow" => "POST" }, [] ] unless req.post?
+
+    msg = JSON.parse(req.body.read)
+    return [ 202, {}, [] ] unless msg["id"]
+
+    result = case msg["method"]
+    when "initialize"
+      { protocolVersion: msg.dig("params", "protocolVersion"), capabilities: { tools: {} }, serverInfo: { name: "claude-proxy", version: "1" } }
+    when "ping" then {}
+    when "tools/list"
+      { tools: session.config[:tools].map { |t| { name: t["name"], description: t["description"].to_s, inputSchema: t["input_schema"] || { type: "object" } } } }
+    when "tools/call"
+      tool_use_id = msg.dig("params", "_meta", "claudecode/toolUseId")
+      session.await(tool_use_id) || { content: [ { type: "text", text: "The caller sent no result for this tool call." } ], isError: true }
+    end
+    body = result ? { jsonrpc: "2.0", id: msg["id"], result: result } : { jsonrpc: "2.0", id: msg["id"], error: { code: -32601, message: "Method not found" } }
+    json(200, body)
+  end
+
+  class Stream
+    def initialize(run, finish)
+      @run = run
+      @finish = finish
+    end
+
+    def each
+      message, state = @run.call(->(type, data) { yield "event: #{type}\ndata: #{JSON.generate(data)}\n\n" })
+      @finish.call(message, state, nil)
+    rescue ProxyError => e
+      @finish.call(nil, :dead, e.message)
+      yield "event: error\ndata: #{JSON.generate(type: "error", error: { type: e.type, message: e.message })}\n\n"
+    rescue StandardError => e
+      @finish.call(nil, :dead, e.message)
+      raise
+    end
+  end
+
+  def proxy_stats(session, resumed, started)
+    result = session.result.to_h
+    { session: session.id, account: session.account, resumed: resumed, wall_ms: ((Time.now - started) * 1000).round, session_cost_usd: result["total_cost_usd"] }.compact
+  end
+
+  def track(busy:, failed: nil, resumed: false)
+    @lock.synchronize do
+      @stats[:busy] += busy
+      next if busy.positive?
+
+      @stats[:served] += 1
+      @stats[:failed] += 1 if failed
+      @stats[:resumed] += 1 if resumed
+    end
+  end
+
+  def health
+    stats = @lock.synchronize { @stats.dup }
+    stats.merge(Sessions.count).merge(Accounts.health).merge(ok: true, version: VERSION, started_at: STARTED_AT.iso8601, session_ttl: SESSION_TTL, ignored_params: IGNORED)
+  end
+
+  def json(status, body)
+    [ status, { "content-type" => "application/json" }, [ JSON.generate(body) ] ]
+  end
+
+  def error(status, type, message)
+    json(status, { type: "error", error: { type: type, message: message } })
+  end
+end
+
+$stdout.sync = true
+at_exit { Sessions.close_all }
+Thread.new { loop { sleep 30; Sessions.sweep } }
+puts "Claude proxy on http://#{HOST}:#{PORT}"
+puts "Accounts: #{Accounts::NAMES.map { |n| "#{n} (#{Accounts.login(n)})" }.join(", ")}; mode #{Accounts.health[:account_mode]}"
+Rackup::Handler.get("puma").run(ClaudeProxy, Host: HOST, Port: PORT, Threads: "0:#{THREADS}", Silent: true, http_content_length_limit: MAX_BODY)
