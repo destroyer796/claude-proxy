@@ -98,7 +98,9 @@ These settings are saved in `~/.config/claude-proxy/config.json`, and a running 
 
 A conversation stays on the account it started on. It moves only when that account is rate limited, logged out, disabled, past its cap or removed, or when `use` pins a different account. A moved conversation continues with its history written out as text.
 
-An account that hits a rate limit or fails to log in sits out until its window resets, or for an hour. When every account under its cap is sitting out, the proxy tries them anyway, because it only learns usage from Claude Code's replies. Caps and disabled accounts are never overridden: when no account is left, a request gets a `429 rate_limit_error`.
+The proxy only learns an account's usage from Claude Code's replies, so it can't see what you use elsewhere (claude.ai, or Claude Code itself). To keep that from going stale, before it chooses an account for a new or moving conversation it first checks every account it hasn't heard from in the last 5 minutes. Each check is a one-word Haiku call (about a second, and a tiny fraction of a percent of usage). The checks run in parallel. A pinned account (`use` or `x-claude-account`) isn't checked, because there's no choice to make.
+
+An account that hits a rate limit or fails to log in sits out until its window resets, or for an hour. When every account under its cap is sitting out, the proxy tries them anyway. Caps and disabled accounts are never overridden: when no account is left, a request gets a `429 rate_limit_error`.
 
 ## Settings
 
@@ -111,6 +113,7 @@ Environment variables, or `KEY=value` lines in `~/.config/claude-proxy/.env`:
 | `CLAUDE_PROXY_PASSWORD` | none | Callers must send it as `x-api-key` or `Authorization: Bearer`. |
 | `CLAUDE_PROXY_SESSION_TTL` | `900` | Seconds an idle conversation keeps its Claude Code process. |
 | `CLAUDE_PROXY_MAX_SESSIONS` | `16` | Claude Code processes kept at once. |
+| `CLAUDE_PROXY_USAGE_MAX_AGE` | `300` | Seconds an account's usage counts as current. Before choosing an account, older numbers are checked again with a one-word Haiku call. `0` turns this off. |
 | `CLAUDE_PROXY_THREADS` | `64` | Web server threads. |
 | `CLAUDE_PROXY_HOME` | `~/.config/claude-proxy` | Where accounts and settings live. |
 

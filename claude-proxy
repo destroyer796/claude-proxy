@@ -59,6 +59,7 @@ PORT = Integer(ENV.fetch("CLAUDE_PROXY_LISTEN_PORT", 8789))
 THREADS = Integer(ENV.fetch("CLAUDE_PROXY_THREADS", 64))
 SESSION_TTL = Integer(ENV.fetch("CLAUDE_PROXY_SESSION_TTL", 900))
 MAX_SESSIONS = Integer(ENV.fetch("CLAUDE_PROXY_MAX_SESSIONS", 16))
+USAGE_MAX_AGE = Integer(ENV.fetch("CLAUDE_PROXY_USAGE_MAX_AGE", 300))
 TURN_TIMEOUT = 600
 MAX_BODY = 32 * 1024 * 1024
 PASSWORD = ENV["CLAUDE_PROXY_PASSWORD"].to_s
@@ -66,6 +67,7 @@ TOOL_PREFIX = "mcp__tools__"
 SERVER_TOOLS = { "web_search" => "WebSearch", "web_fetch" => "WebFetch" }.freeze
 LOGIN_FAILED = %r{invalid api key|please run /login|not logged in|oauth token (has )?(expired|revoked|invalid)|invalid bearer token|authentication_error}i
 IGNORED = %w[temperature top_p top_k stop_sequences].freeze
+CLAUDE_ENV = { "ANTHROPIC_API_KEY" => nil, "ANTHROPIC_BASE_URL" => nil, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" => "1" }.freeze
 
 class ProxyError < StandardError
   attr_reader :status, :type
@@ -205,7 +207,9 @@ module Accounts
   LIMITED_FOR = 300
   LOGIN_FAILED_FOR = 3600
   RELOAD_EVERY = 1
+  PROBE_TIMEOUT = 30
   @lock = Mutex.new
+  @probing = {}
   @accounts = []
   @state = {}
   @mode = "auto"
@@ -258,6 +262,7 @@ module Accounts
   def pick(requested)
     return requested if requested
 
+    freshen
     @lock.synchronize do
       refresh
       next @mode unless @mode == "auto"
@@ -268,6 +273,7 @@ module Accounts
 
   # Whether a conversation already on this account should stay there.
   def keep?(name, requested)
+    freshen(only: name) unless requested
     @lock.synchronize do
       refresh
       want = requested || (@mode == "auto" ? nil : @mode)
@@ -280,11 +286,78 @@ module Accounts
   def fallback(name, requested)
     return nil if requested
 
+    freshen(except: name)
     @lock.synchronize do
       refresh
       next nil unless @mode == "auto"
 
       choose(Time.now, except: name)
+    end
+  end
+
+  # Before a choice between accounts, asks Claude Code again about each one
+  # whose usage this proxy last heard more than USAGE_MAX_AGE seconds ago, so
+  # a big prompt doesn't go to an account that filled up elsewhere since.
+  # With only: the conversation's own account, checked only when it has a cap
+  # (without one it stays put whatever its usage).
+  def freshen(except: nil, only: nil)
+    probes = @lock.synchronize do
+      refresh
+      next [] unless @mode == "auto" && USAGE_MAX_AGE.positive?
+
+      now = Time.now
+      pool = @accounts.select { |a| Config.enabled?(a) && a["name"] != except }
+      names = if only then pool.select { |a| a["name"] == only && a["cap"] }
+      elsif pool.size > 1 || pool.any? { |a| a["cap"] } then pool
+      else []
+      end
+      names = names.map { |a| a["name"] }.reject { |n| limited?(n, now) || !stale?(n, now) }
+      names.map { |n| @probing[n] ||= Thread.new { probe(n) } }
+    end
+    probes.each { |t| t.join(PROBE_TIMEOUT + 5) }
+  end
+
+  # One tiny Haiku call on the account, for the rate_limit_event Claude Code
+  # reports with it.
+  def probe(name)
+    env = CLAUDE_ENV.merge(self.env(name))
+    args = [ "claude", "-p", "--output-format", "stream-json", "--verbose", "--model", "haiku", "--tools", "", "--strict-mcp-config",
+             "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence", "--system-prompt", "Reply with one word.", "ok" ]
+    result = nil
+    err = ""
+    Dir.mktmpdir("claude-proxy-probe") do |dir|
+      Open3.popen3(env, *args, chdir: dir) do |stdin, stdout, stderr, wait|
+        stdin.close
+        reader = Thread.new { stderr.read rescue "" }
+        timer = Thread.new { sleep PROBE_TIMEOUT; Process.kill("TERM", wait.pid) rescue nil }
+        stdout.each_line do |line|
+          (event = JSON.parse(line) rescue nil) or next
+          record(name, event["rate_limit_info"].to_h) if event["type"] == "rate_limit_event"
+          result = event if event["type"] == "result"
+        end
+        timer.kill
+        wait.join
+        err = reader.value.to_s
+      end
+    end
+    status = result.to_h["api_error_status"].to_i
+    text = result.to_h["is_error"] ? result["result"].to_s : err.strip
+    status = 401 if status.zero? && text.match?(LOGIN_FAILED)
+    unavailable(name, status, text) if [ 401, 403, 429 ].include?(status)
+    $stdout.puts "checked account #{name}: #{usage_line(name)}"
+  rescue StandardError => e
+    $stdout.puts "couldn't check account #{name}: #{e.message[0, 200]}"
+  ensure
+    @lock.synchronize do
+      state(name)[:probed_at] = Time.now
+      @probing.delete(name)
+    end
+  end
+
+  def usage_line(name)
+    @lock.synchronize do
+      windows = state(name)[:windows].map { |w, v| "#{{ "five_hour" => "5h", "seven_day" => "week" }.fetch(w, w)} #{(v[:utilization] * 100).round}%" }
+      windows.empty? ? "no usage reported" : windows.join(", ")
     end
   end
 
@@ -379,7 +452,7 @@ module Accounts
   end
 
   def blank
-    { served: 0, windows: {}, seen_at: nil, limited_until: nil, error: nil }
+    { served: 0, windows: {}, seen_at: nil, probed_at: nil, limited_until: nil, error: nil }
   end
 
   # The best usable account by the strategy. The limits this proxy saw are
@@ -416,6 +489,11 @@ module Accounts
     return 1.0 if limited?(name, now)
 
     state(name)[:windows].values.map { |w| w[:resets_at] > now.to_i ? w[:utilization] : 0.0 }.max || 0.0
+  end
+
+  def stale?(name, now)
+    heard = [ state(name)[:seen_at], state(name)[:probed_at] ].compact.max
+    heard.nil? || now - heard > USAGE_MAX_AGE
   end
 
   def limited?(name, now)
@@ -816,8 +894,7 @@ class Session
   private
 
   def env
-    vars = { "ANTHROPIC_API_KEY" => nil, "ANTHROPIC_BASE_URL" => nil, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" => "1",
-             "ENABLE_TOOL_SEARCH" => "false", "MCP_TOOL_TIMEOUT" => ((SESSION_TTL + 60) * 1000).to_s }
+    vars = CLAUDE_ENV.merge("ENABLE_TOOL_SEARCH" => "false", "MCP_TOOL_TIMEOUT" => ((SESSION_TTL + 60) * 1000).to_s)
     vars["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = @config[:max_tokens].to_s if @config[:max_tokens]
     vars["MAX_THINKING_TOKENS"] = @config[:thinking]["budget_tokens"].to_s if @config[:thinking].to_h["budget_tokens"]
     vars.merge(Accounts.env(@account))
