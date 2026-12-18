@@ -33,6 +33,7 @@ require "io/console"
 require "json"
 require "open3"
 require "securerandom"
+require "shellwords"
 require "time"
 require "tmpdir"
 
@@ -50,6 +51,7 @@ def load_env(path)
   end
 end
 
+SELF = File.expand_path(__FILE__)
 load_env(File.expand_path(".env", __dir__))
 CONFIG_DIR = File.expand_path(ENV["CLAUDE_PROXY_HOME"] || File.join(ENV["XDG_CONFIG_HOME"] || "~/.config", "claude-proxy"))
 load_env(File.join(CONFIG_DIR, ".env"))
@@ -178,6 +180,20 @@ module Config
     end
   end
 
+  # Whether a new account, or a renamed one, may be called this.
+  def check_name!(settings, name)
+    raise Error, "There's already an account #{name}." if settings["accounts"].any? { |a| a["name"] == name }
+    raise Error, "Account names use letters, digits, '.', '-' or '_', at most 32." unless name.to_s.match?(NAME)
+    raise Error, "auto can't be an account name: `claude-proxy use auto` means the strategy." if name == "auto"
+  end
+
+  # A new folder for a browser login's Claude Code config.
+  def login_dir(settings, name)
+    dir = File.join(LOGINS_DIR, name)
+    used = settings["accounts"].filter_map { |a| File.expand_path(a["dir"]) if a["dir"] }
+    used.include?(dir) || File.exist?(dir) ? "#{dir}-#{SecureRandom.hex(3)}" : dir
+  end
+
   # Which login the account is, whatever it's called.
   def identity(account)
     case account["type"]
@@ -255,6 +271,11 @@ module Accounts
     @lock.synchronize { @checked_at = nil; refresh }
   rescue Config::Error => e
     raise ProxyError.new(400, "invalid_request_error", e.message)
+  end
+
+  # Rereads config.json now, after a command changed it.
+  def reload
+    @lock.synchronize { @checked_at = nil; refresh }
   end
 
   # The account an x-claude-account header names, checked.
@@ -555,12 +576,13 @@ module CLI
 
       claude-proxy                          run the proxy (http://#{HOST}:#{PORT})
       claude-proxy accounts                 list accounts, their usage and settings
+      claude-proxy accounts check           check every account's usage now, then list them
       claude-proxy accounts add [NAME]      log in another Claude account in the browser
       claude-proxy accounts add NAME --token [TOKEN]
                                             add one by a token from `claude setup-token`
       claude-proxy accounts add NAME --claude-code
                                             add Claude Code's own login back
-      claude-proxy accounts rename NAME NEW give an account another name
+      claude-proxy accounts rename OLD NEW  give an account another name
       claude-proxy accounts remove NAME     forget an account (asks first; --yes skips)
       claude-proxy accounts disable NAME    keep it but send it nothing new
       claude-proxy accounts enable NAME     send it conversations again
@@ -597,6 +619,7 @@ module CLI
     sub, *rest = args
     case sub
     when nil, "list" then list
+    when "check" then check
     when "add" then add(rest)
     when "remove", "rm" then remove(rest)
     when "enable", "disable" then toggle(sub == "enable", rest)
@@ -633,6 +656,11 @@ module CLI
     puts live ? "▸ marks the account the next new conversation goes to." : "The proxy isn't running on #{client_host}:#{PORT}, so usage is unknown."
   end
 
+  def check
+    request(:post, "/accounts", { check: true }) or fail!("The proxy isn't running on #{client_host}:#{PORT}, so it can't check usage.")
+    list
+  end
+
   def usage_text(row)
     windows = row["windows"].to_h.map do |name, w|
       at = Time.at(w["resets_at"].to_i)
@@ -647,9 +675,7 @@ module CLI
     name, token = args
     settings = Config.load
     name ||= next_name(settings)
-    fail!("Account #{name} already exists.") if settings["accounts"].any? { |a| a["name"] == name }
-    fail!("Account names use letters, digits, '.', '-' or '_', at most 32.") unless name.match?(Config::NAME)
-    fail!("auto can't be an account name: `claude-proxy use auto` means the strategy.") if name == "auto"
+    Config.check_name!(settings, name)
 
     account = if claude_code
       fail!("Claude Code's own login is already account #{settings["accounts"].find { |a| a["type"] == "claude-code" }["name"]}.") if settings["accounts"].any? { |a| a["type"] == "claude-code" }
@@ -668,11 +694,7 @@ module CLI
   # Logs a new account in, in its own Claude Code config folder.
   def login(name)
     need_claude!
-    dir = File.join(Config::LOGINS_DIR, name)
-    used = Config.load["accounts"].filter_map { |a| File.expand_path(a["dir"]) if a["dir"] }
-    dir = "#{dir}-#{SecureRandom.hex(3)}" if used.include?(dir)
-    fail!("#{dir} already exists. Remove it or pick another name.") if File.exist?(dir)
-
+    dir = Config.login_dir(Config.load, name)
     FileUtils.mkdir_p(dir, mode: 0o700)
     puts "Log in to the Claude account for #{name} in the browser that opens."
     system(login_env(dir), "claude", "auth", "login")
@@ -756,9 +778,7 @@ module CLI
     settings = Config.load
     account!(settings, old)
     return puts("Account #{old} is already called that.") if old == new
-    fail!("There's already an account #{new}.") if settings["accounts"].any? { |a| a["name"] == new }
-    fail!("Account names use letters, digits, '.', '-' or '_', at most 32.") unless new.match?(Config::NAME)
-    fail!("auto can't be an account name: `claude-proxy use auto` means the strategy.") if new == "auto"
+    Config.check_name!(settings, new)
 
     Config.update do |s|
       s["accounts"].find { |a| a["name"] == old }["name"] = new
@@ -1075,6 +1095,132 @@ module Sessions
   end
 end
 
+# Browser logins for new accounts asked for over HTTP, such as from the
+# OpenCode plugin. Claude Code's `auth login` runs here with its browser
+# swapped for a script that keeps the link, so the caller can open it on its
+# own screen; the link's page answers to a port here, so that only works on
+# this machine. The other link it prints works anywhere: its page shows a
+# code to pass back. Once the login finishes, the account is added.
+module Logins
+  module_function
+
+  TIMEOUT = 600
+  @all = {}
+  @lock = Mutex.new
+
+  def start(name)
+    raise Config::Error, "Claude Code isn't installed where the proxy runs." unless CLI.claude?
+
+    settings = Config.load
+    name = name.to_s.strip
+    name = CLI.next_name(settings) if name.empty?
+    Config.check_name!(settings, name)
+    prune
+
+    id = SecureRandom.uuid
+    dir = Config.login_dir(settings, name)
+    tmp = Dir.mktmpdir("claude-proxy-login")
+    FileUtils.mkdir_p(dir, mode: 0o700)
+    browser = File.join(tmp, "browser")
+    File.write(browser, "#!/bin/sh\nprintf '%s' \"$1\" > #{File.join(tmp, "url").shellescape}\n")
+    File.chmod(0o700, browser)
+    stdin, out, wait = Open3.popen2e(CLI.login_env(dir).merge("BROWSER" => browser), "claude", "auth", "login", chdir: tmp)
+    login = { id: id, name: name, dir: dir, tmp: tmp, stdin: stdin, wait: wait, output: +"", status: "waiting", started: Time.now }
+    @lock.synchronize { @all[id] = login }
+    Thread.new do
+      loop { login[:output] << out.readpartial(4096) }
+    rescue EOFError, IOError
+      nil
+    end
+    Thread.new { finish(login) }
+
+    # Wait briefly for both links, so the first answer can carry them.
+    20.times { break if links(login).values.all?; sleep 0.25 }
+    info(id)
+  end
+
+  def info(id)
+    login = @lock.synchronize { @all[id] } or return nil
+
+    { id: id, name: login[:name], status: login[:status], message: login[:message], email: login[:email] }.merge(links(login)).compact
+  end
+
+  def code(id, code)
+    login = @lock.synchronize { @all[id] } or return nil
+    raise Config::Error, "That login isn't waiting any more (#{login[:status]})." unless login[:status] == "waiting"
+    raise Config::Error, "No code given." if code.to_s.strip.empty?
+
+    login[:stdin].puts(code.to_s.strip)
+    login[:stdin].flush
+    info(id)
+  rescue Errno::EPIPE, IOError
+    info(id)
+  end
+
+  def cancel(id)
+    login = @lock.synchronize { @all[id] } or return nil
+    stop(login, "cancelled")
+    info(id)
+  end
+
+  def stop_all
+    @lock.synchronize { @all.values }.each { |l| stop(l, "cancelled") }
+  end
+
+  def stop(login, status)
+    @lock.synchronize do
+      next unless login[:status] == "waiting"
+
+      login[:status] = status
+      login[:message] = status == "cancelled" ? "Login cancelled; nothing was added." : "The login wasn't finished within #{TIMEOUT / 60} minutes, so nothing was added."
+    end
+    Process.kill("TERM", login[:wait].pid) if login[:wait].alive?
+  rescue Errno::ESRCH
+    nil
+  end
+
+  # browser_url answers to a port on this machine; url shows a code instead.
+  def links(login)
+    opened = File.join(login[:tmp], "url")
+    printed = login[:output][%r{https://[^\s\e\a]+}]
+    { browser_url: (File.read(opened).strip if File.file?(opened)), url: printed }
+  rescue SystemCallError
+    { browser_url: nil, url: printed }
+  end
+
+  def finish(login)
+    timer = Thread.new { sleep TIMEOUT; stop(login, "timed out") }
+    login[:wait].join
+    timer.kill
+    status = login[:status] == "waiting" ? CLI.auth_status(login[:dir]) : {}
+    if status["loggedIn"]
+      account = { "name" => login[:name], "type" => "login", "dir" => login[:dir], "email" => status["email"] }.compact
+      Config.update { |s| s["accounts"] << account }
+      Accounts.reload
+      login[:email] = status["email"]
+      login[:status] = "done"
+      login[:message] = "Added account #{login[:name]} (#{Config.label(account)})."
+      $stdout.puts "added account #{login[:name]} by a browser login"
+    else
+      FileUtils.rm_rf(login[:dir])
+      @lock.synchronize { login[:status] = "failed" if login[:status] == "waiting" }
+      login[:message] ||= "That login didn't finish, so nothing was added."
+    end
+  rescue Config::Error => e
+    FileUtils.rm_rf(login[:dir])
+    login[:status] = "failed"
+    login[:message] = e.message
+  ensure
+    login[:stdin].close rescue nil
+    FileUtils.rm_rf(login[:tmp])
+    login[:ended] = Time.now
+  end
+
+  def prune
+    @lock.synchronize { @all.reject! { |_, l| l[:ended] && Time.now - l[:ended] > 600 } }
+  end
+end
+
 # Between Messages API content and what Claude Code and MCP take.
 module Convert
   module_function
@@ -1206,7 +1352,14 @@ module ClaudeProxy
     return json(200, authorized?(req) ? health : { ok: true }) if req.get? && req.path == "/health"
     return error(401, "authentication_error", "Wrong or missing password") unless authorized?(req)
     return mcp(req, Regexp.last_match(1)) if req.path =~ %r{\A/mcp/([\w-]+)\z}
+    # A web page can't send JSON here without the browser asking first (and
+    # the proxy never agrees), so it can't change the accounts.
+    if req.path.start_with?("/accounts") && !req.get? && req.media_type != "application/json"
+      return error(415, "invalid_request_error", "Changes to accounts need content-type: application/json")
+    end
     return accounts(req) if req.path == "/accounts"
+    return command(req) if req.path == "/accounts/command" && req.post?
+    return login(req, Regexp.last_match(1)) if req.path =~ %r{\A/accounts/login(?:/([\w-]+))?\z}
     return error(404, "not_found_error", "Only POST /v1/messages is served") unless req.post? && req.path == "/v1/messages"
 
     messages(JSON.parse(req.body.read), Accounts.check(req.get_header("HTTP_X_CLAUDE_ACCOUNT")))
@@ -1233,6 +1386,45 @@ module ClaudeProxy
       Accounts.check_all if body["check"]
     end
     json(200, Accounts.health)
+  end
+
+  # POST {"args": ["accounts", "cap", "1", "80"], "input": "…"} runs that
+  # `claude-proxy` command, the same as in a terminal, with input as its
+  # stdin (a token for `accounts add NAME --token`). A browser login goes
+  # through /accounts/login instead, which can hand the caller its link.
+  COMMANDS = %w[accounts use strategy help].freeze
+
+  def command(req)
+    body = JSON.parse(req.body.read)
+    args = Array(body["args"]).map(&:to_s)
+    raise ProxyError.new(400, "invalid_request_error", "args must start with one of #{COMMANDS.join(", ")}") unless COMMANDS.include?(args.first)
+    if args[0, 2] == %w[accounts add] && (args & %w[--token --claude-code]).empty?
+      raise ProxyError.new(400, "invalid_request_error", "A browser login goes through POST /accounts/login")
+    end
+
+    out, status = Open3.capture2e(RbConfig.ruby, SELF, *args, stdin_data: body["input"].to_s, chdir: Dir.home)
+    raise ProxyError.new(400, "invalid_request_error", out.strip) unless status.success?
+
+    Accounts.reload
+    json(200, Accounts.health.merge(output: out.strip))
+  end
+
+  # POST {"name": "work"} starts a browser login for a new account; GET
+  # /accounts/login/ID says how it's going; POST /accounts/login/ID {"code":
+  # "…"} passes on the code the login page shows; DELETE cancels it.
+  def login(req, id)
+    if id.nil?
+      raise ProxyError.new(405, "invalid_request_error", "POST to start a login") unless req.post?
+
+      return json(200, Logins.start(JSON.parse(req.body.read)["name"]))
+    end
+    found = if req.get? then Logins.info(id)
+    elsif req.post? then Logins.code(id, JSON.parse(req.body.read)["code"])
+    elsif req.delete? then Logins.cancel(id)
+    end
+    found ? json(200, found) : error(404, "not_found_error", "No login #{id}")
+  rescue Config::Error => e
+    error(400, "invalid_request_error", e.message)
   end
 
   def messages(body, requested)
@@ -1520,7 +1712,7 @@ end
 
 $stdout.sync = true
 closing = nil
-at_exit { closing&.join; Sessions.close_all }
+at_exit { closing&.join; Logins.stop_all; Sessions.close_all }
 Thread.new { loop { sleep 30; Sessions.sweep } }
 puts "Claude proxy on http://#{HOST}:#{PORT}"
 puts Accounts.summary
@@ -1533,7 +1725,7 @@ Rackup::Handler.get("puma").run(ClaudeProxy, Host: HOST, Port: PORT, Threads: "0
   launcher.events.after_booted do
     %w[TERM INT].each do |signal|
       puma = Signal.trap(signal) do
-        closing ||= Thread.new { Sessions.close_all }
+        closing ||= Thread.new { Logins.stop_all; Sessions.close_all }
         puma.call if puma.respond_to?(:call)
       end
     end

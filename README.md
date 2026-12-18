@@ -54,7 +54,7 @@ curl http://127.0.0.1:8789/v1/messages -H 'content-type: application/json' \
   -d '{"model": "claude-haiku-5-5", "max_tokens": 100, "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-`GET /health` shows the proxy's state.
+`GET /health` shows the proxy's state. `POST /accounts/command` with `{"args": ["accounts", "cap", "1", "80"]}` runs any of the commands below and returns their output, and `POST /accounts/login` starts a browser login; the OpenCode plugin uses both.
 
 ## Accounts
 
@@ -65,6 +65,7 @@ claude-proxy accounts add              # log in another account in the browser
 claude-proxy accounts add work         # the same, with a name
 claude-proxy accounts add ci --token   # paste a token from `claude setup-token`
 claude-proxy accounts                  # list them, with usage when the proxy is running
+claude-proxy accounts check            # check every account's usage first
 claude-proxy accounts rename 2 ci      # give one another name
 claude-proxy accounts remove work
 ```
@@ -128,7 +129,16 @@ Environment variables, or `KEY=value` lines in `~/.config/claude-proxy/.env`:
 claude 2 5h 9% week 17% · 1 5h 94%
 ```
 
-Numbers turn yellow at 70% and red at 90%. The account shown is the pinned one if there is one, otherwise the one the latest call went to, which is where a running conversation stays. `/proxy` (also in the command palette) lists every account's usage. Pick one to pin it, or `auto` to go back to the strategy. `ctrl+r` in that list checks every account's usage right away. None of this sends anything to the model.
+Numbers turn yellow at 70% and red at 90%. The account shown is the pinned one if there is one, otherwise the one the latest call went to, which is where a running conversation stays.
+
+`/proxy` (also in the command palette) opens a menu with every account's usage:
+
+- Pick an account to pin it, or `auto` to go back to the strategy.
+- `ctrl+e` on an account renames it, sets its cap, disables or enables it, moves it up or down, or removes it.
+- **Add an account…** logs one in in the browser (the login runs on the proxy; when the proxy is on the same machine your browser opens on its own, and otherwise you open the link and paste back the code the page shows), takes a token from `claude setup-token`, or adds Claude Code's own login back.
+- **Strategy…** switches between most-room and in-order, and `ctrl+r` or **Check usage now** checks every account's usage right away.
+
+Every command also works typed out, the same as in a terminal: `/proxy accounts cap 1 80`, `/proxy use auto`, `/proxy strategy in-order`, `/proxy help`. The `accounts` can be left out (`/proxy rename 2 work`). None of this sends anything to the model.
 
 To turn it on, add the folder to `~/.config/opencode/cli.json`:
 
