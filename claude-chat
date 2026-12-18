@@ -3,15 +3,16 @@
 # Claude reads, searches and edits files and runs commands here, asking
 # before it changes anything. Type /help inside for commands and keys.
 #
-#   ./claude-chat                   start in this directory
-#   ./claude-chat -m sonnet         pick a model (opus, sonnet, haiku, fable or a full id)
-#   ./claude-chat -c                continue the last conversation in this directory
-#   ./claude-chat -r                pick an earlier conversation to resume
-#   ./claude-chat -p "prompt"       run one prompt, print the answer, exit
-#   ./claude-chat --mode MODE       start in default, accept-edits, plan or bypass mode
+#   claude-chat                   start in this directory
+#   claude-chat -m sonnet         pick a model (opus, sonnet, haiku, fable or a full id)
+#   claude-chat -c                continue the last conversation in this directory
+#   claude-chat -r                pick an earlier conversation to resume
+#   claude-chat -p "prompt"       run one prompt, print the answer, exit
+#   claude-chat --mode MODE       start in default, accept-edits, plan or bypass mode
 #
-# Environment: CLAUDE_PROXY_URL (default http://127.0.0.1:8789),
-# CLAUDE_PROXY_PASSWORD, CLAUDE_CHAT_MODEL.
+# Environment: CLAUDE_PROXY_URL (default http://127.0.0.1:8789, or the port
+# in CLAUDE_PROXY_LISTEN_PORT), CLAUDE_PROXY_PASSWORD, CLAUDE_CHAT_MODEL. They
+# can also go in claude-proxy's .env (~/.config/claude-proxy/.env).
 require "fileutils"
 require "io/console"
 require "json"
@@ -23,7 +24,20 @@ require "tempfile"
 require "time"
 require "uri"
 
-BASE = URI(ENV.fetch("CLAUDE_PROXY_URL", "http://127.0.0.1:8789"))
+# KEY=value lines from claude-proxy's .env files; variables already set win.
+[ File.expand_path(".env", __dir__), File.join(File.expand_path(ENV["CLAUDE_PROXY_HOME"] || File.join(ENV["XDG_CONFIG_HOME"] || "~/.config", "claude-proxy")), ".env") ].each do |path|
+  next unless File.file?(path)
+
+  File.foreach(path) do |line|
+    next unless line =~ /\A\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*?)\s*\z/
+
+    value = Regexp.last_match(2)
+    value = value[1..-2] if value.size >= 2 && value[0] == value[-1] && [ '"', "'" ].include?(value[0])
+    ENV[Regexp.last_match(1)] ||= value
+  end
+end
+
+BASE = URI(ENV.fetch("CLAUDE_PROXY_URL", "http://127.0.0.1:#{ENV.fetch("CLAUDE_PROXY_LISTEN_PORT", 8789)}"))
 PASSWORD = ENV["CLAUDE_PROXY_PASSWORD"].to_s
 ALIASES = { "opus" => "claude-opus-5-5", "sonnet" => "claude-sonnet-5-5", "haiku" => "claude-haiku-5-5", "fable" => "claude-fable-5-2" }.freeze
 EFFORTS = %w[low medium high xhigh max].freeze
@@ -807,7 +821,7 @@ class Agent
     SPINNER.reset
     @messages = snapshot unless progressed
     close_open_calls
-    puts "  ⎿  #{UI.red(e.is_a?(Errno::ECONNREFUSED) ? "Can't reach the proxy at #{BASE}. Is ./claude-proxy running?" : "API error: #{e.message}")}"
+    puts "  ⎿  #{UI.red(e.is_a?(Errno::ECONNREFUSED) ? "Can't reach the proxy at #{BASE}. Is claude-proxy running?" : "API error: #{e.message}")}"
   ensure
     SPINNER.reset
     puts unless @quiet
@@ -1193,7 +1207,7 @@ class App
     v = JSON.parse(res.body)["version"]
     UI.green("up") + (v ? UI.dim(" (Claude Code #{v.split.first})") : "")
   rescue StandardError
-    UI.red("not reachable at #{BASE} (start ./claude-proxy)")
+    UI.red("not reachable at #{BASE} (start claude-proxy)")
   end
 
   def status_line

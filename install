@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Installs the claude-proxy and claude-chat commands. Run ./install from a
+# clone, or without one:
+#
+#   curl -fsSL https://raw.githubusercontent.com/destroyer796/claude-proxy/main/install | bash
+#
+# which clones into ~/.local/share/claude-proxy first (running it again
+# updates that clone). ./install --uninstall removes the commands and keeps
+# your accounts and settings in ~/.config/claude-proxy.
+set -euo pipefail
+
+REPO_URL="${CLAUDE_PROXY_REPO:-https://github.com/destroyer796/claude-proxy.git}"
+SRC="${CLAUDE_PROXY_SRC:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-proxy}"
+BIN="${CLAUDE_PROXY_BIN:-$HOME/.local/bin}"
+COMMANDS=(claude-proxy claude-chat)
+
+die() { printf 'install: %s\n' "$*" >&2; exit 1; }
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2>/dev/null && pwd || true)"
+if [ -n "$here" ] && [ -f "$here/claude-proxy" ] && [ -f "$here/Gemfile" ]; then
+  dir="$here"
+elif [ "${1:-}" = "--uninstall" ]; then
+  dir="$SRC"
+else
+  command -v git > /dev/null || die "git is needed to download claude-proxy."
+  if [ -d "$SRC/.git" ]; then
+    echo "Updating $SRC"
+    git -C "$SRC" checkout --quiet -- Gemfile.lock 2> /dev/null || true
+    git -C "$SRC" pull --ff-only --quiet
+  else
+    echo "Downloading into $SRC"
+    git clone --quiet "$REPO_URL" "$SRC"
+  fi
+  dir="$SRC"
+fi
+
+if [ "${1:-}" = "--uninstall" ]; then
+  for c in "${COMMANDS[@]}"; do
+    if [ -L "$BIN/$c" ] && [ "$(readlink "$BIN/$c")" = "$dir/$c" ]; then
+      rm "$BIN/$c"
+      echo "Removed $BIN/$c"
+    fi
+  done
+  echo "Your accounts and settings are still in ${CLAUDE_PROXY_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-proxy}; delete that folder to forget them."
+  exit 0
+fi
+
+command -v ruby > /dev/null || die "Ruby 3.2 or newer is needed: https://www.ruby-lang.org/en/documentation/installation/ (or 'brew install ruby', 'mise use -g ruby')."
+ruby -e 'exit(Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("3.2") ? 0 : 1)' ||
+  die "Ruby 3.2 or newer is needed; $(command -v ruby) is $(ruby -e 'print RUBY_VERSION')."
+command -v bundle > /dev/null || die "Bundler is needed: gem install bundler"
+
+echo "Installing gems into $dir/vendor/bundle"
+(
+  cd "$dir"
+  export BUNDLE_GEMFILE="$dir/Gemfile"
+  bundle config set --local path vendor/bundle > /dev/null
+  bundle install --quiet
+)
+
+mkdir -p "$BIN"
+for c in "${COMMANDS[@]}"; do
+  chmod +x "$dir/$c"
+  ln -sfn "$dir/$c" "$BIN/$c"
+  echo "Linked $BIN/$c"
+done
+
+case ":$PATH:" in
+  *":$BIN:"*) ;;
+  *) echo "Add $BIN to your PATH, e.g. echo 'export PATH=\"$BIN:\$PATH\"' >> ~/.bashrc (or ~/.zshrc)." ;;
+esac
+
+if ! command -v claude > /dev/null; then
+  echo "Claude Code isn't installed yet. claude-proxy runs it, so install it and log in first: https://claude.com/claude-code"
+fi
+
+cat <<'TEXT'
+
+Done. Next:
+  claude-proxy                 start the proxy on http://127.0.0.1:8789
+  claude-proxy accounts add    log in another Claude account (optional)
+  claude-proxy help            every command
+  claude-chat                  a coding agent in your terminal that uses the proxy
+TEXT

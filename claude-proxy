@@ -1,8 +1,7 @@
 #!/usr/bin/env ruby
-# A local Messages API for trying things out, answered by Claude Code (`claude
-# -p`) on your Claude login. Point any Anthropic SDK at it (base URL
-# http://127.0.0.1:8789) and it speaks the API itself. Run `bundle install`
-# once, then `./claude-proxy`.
+# A local Messages API answered by Claude Code (`claude -p`) on your Claude
+# login. Point any Anthropic SDK at it (base URL http://127.0.0.1:8789) and it
+# speaks the API itself. See README.md, or run `claude-proxy help`.
 #
 # - Tools are real tool calls. Each conversation runs in its own Claude Code
 #   process that sees the caller's tools through an MCP server this proxy
@@ -21,29 +20,27 @@
 #   own still do with thinking off (the blocks are hidden but count toward
 #   max_tokens), and Claude Code adds its environment note and the account's
 #   organization instructions to every conversation.
-# - More than one Claude account: account 1 is Claude Code's own login, and
-#   CLAUDE_CODE_OAUTH_TOKEN_2, _3… (tokens from `claude setup-token`) or
-#   CLAUDE_PROXY_CONFIG_DIR_2, _3… (a folder logged in with
-#   `CLAUDE_CONFIG_DIR=<folder> claude /login`) add more; settings can go in a
-#   .env file beside this script. By default each new conversation goes to the
-#   account with the most room left (see Accounts). `./claude-proxy accounts`
-#   shows them, `./claude-proxy use 2` (or 1, or auto) switches the running
-#   proxy, and a request can name one with an x-claude-account header.
-require "bundler/setup" if File.exist?(File.expand_path("Gemfile", __dir__))
+# - Accounts and how new conversations are spread over them live in
+#   config.json in the config folder (~/.config/claude-proxy), written by the
+#   `claude-proxy accounts`, `use` and `strategy` commands. A running proxy
+#   picks changes up within a second. A request can name an account with an
+#   x-claude-account header.
+ENV["BUNDLE_GEMFILE"] = File.expand_path("Gemfile", __dir__)
+require "bundler/setup" if File.exist?(ENV["BUNDLE_GEMFILE"])
 require "digest"
 require "fileutils"
+require "io/console"
 require "json"
 require "open3"
 require "securerandom"
 require "time"
 require "tmpdir"
-require "rack"
-require "rackup"
 
-# KEY=value lines from .env beside this script; variables already set win.
-env_file = File.expand_path(".env", __dir__)
-if File.file?(env_file)
-  File.foreach(env_file) do |line|
+# KEY=value lines from a .env file; variables already set win.
+def load_env(path)
+  return unless File.file?(path)
+
+  File.foreach(path) do |line|
     next unless line =~ /\A\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*?)\s*\z/
 
     key = Regexp.last_match(1)
@@ -52,6 +49,10 @@ if File.file?(env_file)
     ENV[key] ||= value
   end
 end
+
+load_env(File.expand_path(".env", __dir__))
+CONFIG_DIR = File.expand_path(ENV["CLAUDE_PROXY_HOME"] || File.join(ENV["XDG_CONFIG_HOME"] || "~/.config", "claude-proxy"))
+load_env(File.join(CONFIG_DIR, ".env"))
 
 HOST = ENV.fetch("CLAUDE_PROXY_BIND", "127.0.0.1")
 PORT = Integer(ENV.fetch("CLAUDE_PROXY_LISTEN_PORT", 8789))
@@ -65,48 +66,6 @@ TOOL_PREFIX = "mcp__tools__"
 SERVER_TOOLS = { "web_search" => "WebSearch", "web_fetch" => "WebFetch" }.freeze
 LOGIN_FAILED = %r{invalid api key|please run /login|not logged in|oauth token (has )?(expired|revoked|invalid)|invalid bearer token|authentication_error}i
 IGNORED = %w[temperature top_p top_k stop_sequences].freeze
-
-# `./claude-proxy accounts` shows the running proxy's accounts and
-# `./claude-proxy use <account|auto>` switches it.
-if %w[accounts use].include?(ARGV[0])
-  require "net/http"
-  host = %w[0.0.0.0 ::].include?(HOST) ? "127.0.0.1" : HOST
-  begin
-    headers = { "content-type" => "application/json" }
-    headers["x-api-key"] = PASSWORD unless PASSWORD.empty?
-    http = Net::HTTP.new(host, PORT)
-    res = if ARGV[0] == "use"
-      abort "Usage: ./claude-proxy use <account|auto>" unless ARGV[1]
-      http.post("/accounts", JSON.generate(use: ARGV[1]), headers)
-    else
-      http.get("/accounts", headers)
-    end
-    data = JSON.parse(res.body)
-    abort data.dig("error", "message").to_s unless res.is_a?(Net::HTTPSuccess)
-  rescue Errno::ECONNREFUSED
-    abort "No claude-proxy is running on #{host}:#{PORT}."
-  end
-
-  nxt = data["next_account"]
-  puts data["account_mode"] == "auto" ? "Mode: auto. New conversations go to the account with the most room (now #{nxt})." : "Mode: account #{nxt} for everything. `./claude-proxy use auto` to undo."
-  data["accounts"].each do |a|
-    windows = a["windows"].to_h.map do |name, w|
-      at = Time.at(w["resets_at"].to_i)
-      "#{{ "five_hour" => "5h", "seven_day" => "week" }.fetch(name, name)} #{(w["utilization"].to_f * 100).round}% (resets #{at.strftime(at - Time.now < 86_400 ? "%H:%M" : "%a %H:%M")})"
-    end
-    usage = windows.empty? ? "usage unknown until its first call" : "#{windows.join(", ")}, as of #{Time.parse(a["seen_at"]).localtime.strftime("%H:%M")}"
-    notes = [ "#{a["served"]} calls" ]
-    notes << "unavailable until #{Time.parse(a["limited_until"]).localtime.strftime("%a %H:%M")}" if a["limited_until"]
-    notes << a["error"] if a["error"]
-    puts "#{a["name"] == nxt ? "▸" : " "} #{a["name"]}  #{a["login"]}: #{usage} · #{notes.join(" · ")}"
-  end
-  exit
-end
-
-if PASSWORD.empty? && !%w[127.0.0.1 localhost ::1].include?(HOST)
-  abort "claude-proxy needs CLAUDE_PROXY_PASSWORD to listen on #{HOST}"
-end
-abort "claude-proxy needs Claude Code: https://claude.com/claude-code" unless system("command -v claude > /dev/null 2>&1")
 
 class ProxyError < StandardError
   attr_reader :status, :type
@@ -122,58 +81,176 @@ end
 # reply was sent, so the call can move to another account.
 class AccountUnavailable < ProxyError; end
 
-# The Claude accounts conversations run on. In auto mode a new conversation
-# goes to the account with the most room: the one whose fuller window (5-hour
-# or weekly, a window past its reset counting as empty) is lowest, as Claude
-# Code last reported it, staying on the last one used when they tie. An
-# account not heard from yet counts as empty, so each gets tried; a window's
-# use only grows until it resets, so old numbers are a floor. A conversation
-# stays on the account it started on unless that one becomes unavailable or
-# the mode pins another. An account that is rate limited, or whose login
-# fails, sits out until its window resets (or an hour).
+# config.json in the config folder: the accounts, in order, and how new
+# conversations pick one. Until it exists, the accounts come from the
+# environment: Claude Code's own login, then CLAUDE_CODE_OAUTH_TOKEN_2, _3…
+# or CLAUDE_PROXY_CONFIG_DIR_2, _3…; the first change writes them into it.
+#
+#   { "strategy": "most-room", "mode": "auto",
+#     "accounts": [ { "name": "1", "type": "claude-code" },
+#                   { "name": "work", "type": "login", "dir": "…", "email": "…", "cap": 80 },
+#                   { "name": "3", "type": "token", "token": "…", "enabled": false } ] }
+module Config
+  module_function
+
+  class Error < StandardError; end
+
+  PATH = File.join(CONFIG_DIR, "config.json")
+  LOGINS_DIR = File.join(CONFIG_DIR, "accounts")
+  STRATEGIES = %w[most-room in-order].freeze
+  TYPES = %w[claude-code token login].freeze
+  NAME = /\A[A-Za-z0-9][\w.-]{0,31}\z/
+
+  def load
+    data = File.file?(PATH) ? JSON.parse(File.read(PATH)) : {}
+    raise Error, "#{PATH} must hold a JSON object" unless data.is_a?(Hash)
+
+    settings = {
+      "strategy" => data["strategy"] || "most-room",
+      "mode" => data["mode"] || ENV["CLAUDE_PROXY_ACCOUNT"] || "auto",
+      "accounts" => data.key?("accounts") ? data["accounts"] : from_env
+    }
+    validate(settings)
+  rescue JSON::ParserError => e
+    raise Error, "#{PATH} isn't valid JSON: #{e.message[0, 200]}"
+  end
+
+  # Reads the settings, lets the block change them, checks and saves them.
+  # The accounts from the environment are written in on the first save.
+  def update
+    settings = load
+    imported = File.file?(PATH) ? [] : settings["accounts"].reject { |a| a["type"] == "claude-code" }
+    yield settings
+    save(validate(settings))
+    imported.each { |a| warn "Saved account #{a["name"]} from the environment into #{PATH}; its CLAUDE_CODE_OAUTH_TOKEN_#{a["name"]} or CLAUDE_PROXY_CONFIG_DIR_#{a["name"]} line is no longer read." }
+    settings
+  end
+
+  def save(settings)
+    FileUtils.mkdir_p(CONFIG_DIR, mode: 0o700)
+    tmp = "#{PATH}.#{Process.pid}.tmp"
+    File.open(tmp, "w", 0o600) { |f| f.write(JSON.pretty_generate(settings) + "\n") }
+    File.rename(tmp, PATH)
+  end
+
+  def from_env
+    [ { "name" => "1", "type" => "claude-code" } ] + (2..9).filter_map do |n|
+      token = ENV["CLAUDE_CODE_OAUTH_TOKEN_#{n}"].to_s
+      dir = ENV["CLAUDE_PROXY_CONFIG_DIR_#{n}"].to_s
+      if !token.empty? then { "name" => n.to_s, "type" => "token", "token" => token }
+      elsif !dir.empty? then { "name" => n.to_s, "type" => "login", "dir" => File.expand_path(dir) }
+      end
+    end
+  end
+
+  def validate(settings)
+    accounts = settings["accounts"]
+    raise Error, "accounts must be a list" unless accounts.is_a?(Array) && accounts.all?(Hash)
+
+    names = accounts.map { |a| a["name"].to_s }
+    raise Error, "account names must be unique" unless names.uniq.size == names.size
+
+    accounts.each do |a|
+      raise Error, "account name #{a["name"].inspect}: use letters, digits, '.', '-' or '_', at most 32" unless a["name"].to_s.match?(NAME)
+      raise Error, "account #{a["name"]}: type is one of #{TYPES.join(", ")}" unless TYPES.include?(a["type"])
+      raise Error, "account #{a["name"]}: a token account needs its token" if a["type"] == "token" && a["token"].to_s.empty?
+      raise Error, "account #{a["name"]}: a login account needs its dir" if a["type"] == "login" && a["dir"].to_s.empty?
+      raise Error, "account #{a["name"]}: cap is a whole percent from 1 to 100" unless a["cap"].nil? || (a["cap"].is_a?(Integer) && a["cap"].between?(1, 100))
+    end
+    raise Error, "strategy is one of #{STRATEGIES.join(", ")}" unless STRATEGIES.include?(settings["strategy"])
+    raise Error, "mode is auto or one of the accounts (#{names.join(", ")})" unless settings["mode"] == "auto" || names.include?(settings["mode"])
+
+    settings
+  end
+
+  def enabled?(account)
+    account["enabled"] != false
+  end
+
+  # The environment a Claude Code process for this account runs with.
+  def env(account)
+    case account["type"]
+    when "token" then { "CLAUDE_CODE_OAUTH_TOKEN" => account["token"] }
+    when "login" then { "CLAUDE_CONFIG_DIR" => File.expand_path(account["dir"]), "CLAUDE_CODE_OAUTH_TOKEN" => nil }
+    else {}
+    end
+  end
+
+  def label(account)
+    return account["email"] if account["email"]
+
+    case account["type"]
+    when "token" then "token"
+    when "login" then "login in #{account["dir"].to_s.sub(Dir.home, "~")}"
+    else ENV["CLAUDE_CODE_OAUTH_TOKEN"].to_s.empty? ? "Claude Code's own login" : "CLAUDE_CODE_OAUTH_TOKEN"
+    end
+  end
+end
+
+# The Claude accounts conversations run on, kept in step with config.json.
+#
+# A new conversation goes to the pinned account when the mode names one, or
+# else by the strategy: "most-room" picks the account whose fuller window
+# (5-hour or weekly, as Claude Code last reported it, a window past its reset
+# counting as empty) is lowest, staying on the last one used when they tie;
+# "in-order" picks the first in the list. Both skip accounts that are
+# disabled, past their cap, or rate limited or logged out (those sit out
+# until their window resets, or an hour). An account not heard from yet
+# counts as empty, so each gets tried; a window's use only grows until it
+# resets, so old numbers are a floor. A conversation stays on the account it
+# started on unless that one is no longer usable or the mode pins another.
 module Accounts
   module_function
 
   LIMITED_FOR = 300
   LOGIN_FAILED_FOR = 3600
-  LIST = { "1" => {} }.merge((2..9).filter_map do |n|
-    token = ENV["CLAUDE_CODE_OAUTH_TOKEN_#{n}"].to_s
-    dir = ENV["CLAUDE_PROXY_CONFIG_DIR_#{n}"].to_s
-    next if token.empty? && dir.empty?
-
-    [ n.to_s, token.empty? ? { "CLAUDE_CONFIG_DIR" => File.expand_path(dir), "CLAUDE_CODE_OAUTH_TOKEN" => nil } : { "CLAUDE_CODE_OAUTH_TOKEN" => token } ]
-  end.to_h).freeze
-  NAMES = LIST.keys.freeze
-  @state = NAMES.to_h { |n| [ n, { served: 0, windows: {}, seen_at: nil, limited_until: nil, error: nil } ] }
-  @mode = ENV.fetch("CLAUDE_PROXY_ACCOUNT", "auto")
-  abort "CLAUDE_PROXY_ACCOUNT is auto or one of #{NAMES.join(", ")}" unless @mode == "auto" || NAMES.include?(@mode)
-  @last = NAMES.first
+  RELOAD_EVERY = 1
   @lock = Mutex.new
+  @accounts = []
+  @state = {}
+  @mode = "auto"
+  @strategy = "most-room"
+  @last = nil
+  @mtime = :unread
+  @checked_at = nil
 
-  def env(name)
-    LIST.fetch(name)
+  def load!
+    @lock.synchronize { apply(Config.load, File.exist?(Config::PATH) ? File.mtime(Config::PATH) : nil) }
   end
 
-  def login(name)
-    vars = LIST.fetch(name)
-    if vars["CLAUDE_CONFIG_DIR"] then "login in #{vars["CLAUDE_CONFIG_DIR"]}"
-    elsif vars["CLAUDE_CODE_OAUTH_TOKEN"] then "token"
-    else ENV["CLAUDE_CODE_OAUTH_TOKEN"].to_s.empty? ? "Claude Code login" : "token"
+  def env(name)
+    @lock.synchronize do
+      account = find(name) or raise ProxyError.new(503, "api_error", "account #{name} was removed")
+      Config.env(account)
     end
   end
 
-  def use(choice)
-    choice = choice.to_s.strip
-    raise ProxyError.new(400, "invalid_request_error", "account: use auto or one of #{NAMES.join(", ")}") unless choice == "auto" || NAMES.include?(choice)
+  # Saves a new mode or strategy, from POST /accounts.
+  def set(use: nil, strategy: nil)
+    Config.update do |s|
+      if use
+        account = s["accounts"].find { |a| a["name"] == use.to_s }
+        raise Config::Error, "no account #{use} (accounts: #{s["accounts"].map { |a| a["name"] }.join(", ")})" unless use.to_s == "auto" || account
+        raise Config::Error, "account #{use} is disabled" if account && !Config.enabled?(account)
 
-    @lock.synchronize { @mode = choice }
-    $stdout.puts "account mode: #{choice}"
+        s["mode"] = use.to_s
+      end
+      s["strategy"] = strategy.to_s if strategy
+    end
+    @lock.synchronize { @checked_at = nil; refresh }
+  rescue Config::Error => e
+    raise ProxyError.new(400, "invalid_request_error", e.message)
   end
 
+  # The account an x-claude-account header names, checked.
   def check(requested)
     return nil if requested.to_s.empty?
-    raise ProxyError.new(400, "invalid_request_error", "x-claude-account: no account #{requested} (accounts: #{NAMES.join(", ")})") unless NAMES.include?(requested)
 
+    @lock.synchronize do
+      refresh
+      account = find(requested) or raise ProxyError.new(400, "invalid_request_error", "x-claude-account: no account #{requested} (accounts: #{@accounts.map { |a| a["name"] }.join(", ")})")
+      raise ProxyError.new(400, "invalid_request_error", "x-claude-account: account #{requested} is disabled") unless Config.enabled?(account)
+    end
     requested
   end
 
@@ -182,37 +259,39 @@ module Accounts
     return requested if requested
 
     @lock.synchronize do
+      refresh
       next @mode unless @mode == "auto"
 
-      @last = best(Time.now)
+      @last = choose(Time.now) or raise unusable
     end
   end
 
   # Whether a conversation already on this account should stay there.
   def keep?(name, requested)
     @lock.synchronize do
+      refresh
       want = requested || (@mode == "auto" ? nil : @mode)
-      want ? want == name : !limited?(name, Time.now)
+      want ? want == name : usable?(name, Time.now)
     end
   end
 
-  # Another account for a call whose own account couldn't answer, in auto
-  # mode only.
+  # Another account for a call whose own account couldn't answer, when no
+  # account is pinned.
   def fallback(name, requested)
     return nil if requested
 
     @lock.synchronize do
+      refresh
       next nil unless @mode == "auto"
 
-      now = Time.now
-      (NAMES - [ name ]).reject { |n| limited?(n, now) }.min_by { |n| pressure(n, now) }
+      choose(Time.now, except: name)
     end
   end
 
   # What Claude Code's rate_limit_event says about the account's plan.
   def record(name, info)
     @lock.synchronize do
-      s = @state[name]
+      s = state(name)
       s[:windows] = info["unifiedWindows"].to_h.transform_values { |w| { utilization: w["utilization"].to_f, resets_at: w["resetsAt"].to_i } } if info["unifiedWindows"]
       s[:seen_at] = Time.now
       s[:error] = nil
@@ -222,7 +301,7 @@ module Accounts
 
   def unavailable(name, status, message)
     @lock.synchronize do
-      s = @state[name]
+      s = state(name)
       s[:error] = message.to_s[0, 200]
       s[:limited_until] = status == 429 ? limited_until(s[:windows], Time.now) : Time.now + LOGIN_FAILED_FOR
     end
@@ -230,39 +309,117 @@ module Accounts
   end
 
   def served(name)
-    @lock.synchronize { @state[name][:served] += 1 }
+    @lock.synchronize { state(name)[:served] += 1 }
   end
 
   def health
     @lock.synchronize do
+      refresh
       now = Time.now
       {
         account_mode: @mode,
-        next_account: @mode == "auto" ? best(now) : @mode,
-        accounts: NAMES.map do |n|
-          s = @state[n]
-          { name: n, login: login(n), pressure: pressure(n, now).round(3), windows: s[:windows], seen_at: s[:seen_at]&.utc&.iso8601,
-            limited_until: (s[:limited_until].utc.iso8601 if limited?(n, now)), error: s[:error], served: s[:served] }.compact
+        strategy: @strategy,
+        next_account: @mode == "auto" ? choose(now) : @mode,
+        accounts: @accounts.map do |a|
+          n = a["name"]
+          s = state(n)
+          { name: n, login: Config.label(a), type: a["type"], enabled: Config.enabled?(a), cap: a["cap"], usage: usage(n, now).round(3),
+            windows: s[:windows], seen_at: s[:seen_at]&.utc&.iso8601, limited_until: (s[:limited_until].utc.iso8601 if limited?(n, now)),
+            error: s[:error], served: s[:served] }.compact
         end
       }
     end
   end
 
-  # Call with the lock held.
-  def best(now)
-    open = NAMES.reject { |n| limited?(n, now) }
-    open = NAMES if open.empty?
-    open.min_by { |n| [ pressure(n, now), n == @last ? 0 : 1 ] }
+  def summary
+    @lock.synchronize do
+      list = @accounts.map { |a| "#{a["name"]} (#{Config.label(a)}#{", disabled" unless Config.enabled?(a)}#{", cap #{a["cap"]}%" if a["cap"]})" }
+      "Accounts: #{list.join(", ")}; strategy #{@strategy}, mode #{@mode}"
+    end
   end
 
-  def pressure(name, now)
+  # The methods below are called with the lock held.
+
+  # Rereads config.json when it has changed, at most once a second. A broken
+  # file leaves the settings as they were.
+  def refresh
+    return if @checked_at && Time.now - @checked_at < RELOAD_EVERY
+
+    @checked_at = Time.now
+    mtime = File.exist?(Config::PATH) ? File.mtime(Config::PATH) : nil
+    return if mtime == @mtime
+
+    apply(Config.load, mtime)
+  rescue Config::Error, SystemCallError => e
+    $stdout.puts "config.json not reloaded: #{e.message}"
+    @mtime = mtime
+  end
+
+  def apply(settings, mtime)
+    @accounts = settings["accounts"]
+    @strategy = settings["strategy"]
+    @mode = settings["mode"]
+    @mode = "auto" unless @mode == "auto" || find(@mode).then { |a| a && Config.enabled?(a) }
+    @state = @accounts.to_h { |a| [ a["name"], @state[a["name"]] || blank ] }
+    @mtime = mtime
+    $stdout.puts summary_unlocked if @loaded
+    @loaded = true
+  end
+
+  def summary_unlocked
+    "config.json changed: #{@accounts.map { |a| a["name"] + (Config.enabled?(a) ? "" : " (disabled)") }.join(", ")}; strategy #{@strategy}, mode #{@mode}"
+  end
+
+  def find(name)
+    @accounts.find { |a| a["name"] == name.to_s }
+  end
+
+  def state(name)
+    @state[name] ||= blank
+  end
+
+  def blank
+    { served: 0, windows: {}, seen_at: nil, limited_until: nil, error: nil }
+  end
+
+  # The best usable account by the strategy. The limits this proxy saw are
+  # only a guess, so when every account under its cap looks limited it tries
+  # them anyway; caps and disabled accounts are never overridden.
+  def choose(now, except: nil)
+    pool = @accounts.select { |a| Config.enabled?(a) && a["name"] != except && under_cap?(a, now) }.map { |a| a["name"] }
+    open = pool.reject { |n| limited?(n, now) }
+    open = pool if open.empty?
+    return open.first if @strategy == "in-order"
+
+    open.min_by { |n| [ usage(n, now), n == @last ? 0 : 1, @accounts.index { |a| a["name"] == n } ] }
+  end
+
+  def unusable
+    if @accounts.none? { |a| Config.enabled?(a) }
+      ProxyError.new(503, "api_error", "No account is enabled. `claude-proxy accounts enable <name>` turns one back on.")
+    else
+      ProxyError.new(429, "rate_limit_error", "Every enabled account is past its usage cap. `claude-proxy accounts` shows them.")
+    end
+  end
+
+  def usable?(name, now)
+    account = find(name)
+    account && Config.enabled?(account) && under_cap?(account, now) && !limited?(name, now)
+  end
+
+  def under_cap?(account, now)
+    account["cap"].nil? || usage(account["name"], now) * 100 < account["cap"]
+  end
+
+  # How full the account's fuller window is, from 0 to 1.
+  def usage(name, now)
     return 1.0 if limited?(name, now)
 
-    @state[name][:windows].values.map { |w| w[:resets_at] > now.to_i ? w[:utilization] : 0.0 }.max || 0.0
+    state(name)[:windows].values.map { |w| w[:resets_at] > now.to_i ? w[:utilization] : 0.0 }.max || 0.0
   end
 
   def limited?(name, now)
-    until_at = @state[name][:limited_until]
+    until_at = state(name)[:limited_until]
     until_at && until_at > now
   end
 
@@ -272,6 +429,300 @@ module Accounts
     full.any? ? Time.at(full.map { |w| w[:resets_at] }.max) : now + LIMITED_FOR
   end
 end
+
+# The commands besides running the proxy: `claude-proxy help` lists them.
+module CLI
+  module_function
+
+  HELP = <<~TEXT.freeze
+    claude-proxy: a local Messages API answered by Claude Code on your Claude login.
+
+      claude-proxy                          run the proxy (http://#{HOST}:#{PORT})
+      claude-proxy accounts                 list accounts, their usage and settings
+      claude-proxy accounts add [NAME]      log in another Claude account in the browser
+      claude-proxy accounts add NAME --token [TOKEN]
+                                            add one by a token from `claude setup-token`
+      claude-proxy accounts add NAME --claude-code
+                                            add Claude Code's own login back
+      claude-proxy accounts remove NAME     forget an account (asks first; --yes skips)
+      claude-proxy accounts disable NAME    keep it but send it nothing new
+      claude-proxy accounts enable NAME     send it conversations again
+      claude-proxy accounts cap NAME PCT    stop using it once a window passes PCT% (off to clear)
+      claude-proxy accounts order NAME...   move these accounts to the front, in this order
+      claude-proxy use NAME                 send every new conversation to one account
+      claude-proxy use auto                 let the strategy choose (the default)
+      claude-proxy strategy most-room       new conversations go to the emptiest account
+      claude-proxy strategy in-order        use accounts in list order, the next once one is full
+
+    Settings are saved in #{Config::PATH.sub(Dir.home, "~")} and a running proxy picks
+    them up within a second. Environment settings (port, password, …) can go in
+    #{File.join(CONFIG_DIR, ".env").sub(Dir.home, "~")}; README.md lists them.
+  TEXT
+
+  def run(args)
+    command, *rest = args
+    case command
+    when nil, "serve" then return false
+    when "help", "-h", "--help" then puts HELP
+    when "accounts" then accounts(rest)
+    when "use" then use(rest)
+    when "strategy" then strategy(rest)
+    else fail!("Unknown command #{command}. `claude-proxy help` lists the commands.")
+    end
+    true
+  rescue Config::Error => e
+    fail!(e.message)
+  rescue Interrupt
+    exit 130
+  end
+
+  def accounts(args)
+    sub, *rest = args
+    case sub
+    when nil, "list" then list
+    when "add" then add(rest)
+    when "remove", "rm" then remove(rest)
+    when "enable", "disable" then toggle(sub == "enable", rest)
+    when "cap" then cap(rest)
+    when "order" then order(rest)
+    else fail!("Unknown accounts command #{sub}. `claude-proxy help` lists them.")
+    end
+  end
+
+  def list
+    live = request(:get, "/accounts")
+    settings = Config.load
+    mode = live ? live["account_mode"] : settings["mode"]
+    strategy = live ? live["strategy"] : settings["strategy"]
+    rows = live ? live["accounts"] : settings["accounts"].map { |a| { "name" => a["name"], "login" => Config.label(a), "enabled" => Config.enabled?(a), "cap" => a["cap"] } }
+
+    puts "Strategy: #{strategy == "in-order" ? "in-order (accounts in list order, the next once one is full)" : "most-room (the account with the most room left)"}"
+    puts mode == "auto" ? "Mode: auto. New conversations go by the strategy." : "Mode: everything goes to account #{mode}. `claude-proxy use auto` undoes this."
+    puts
+    width = rows.map { |r| r["name"].size }.max.to_i
+    rows.each do |r|
+      notes = []
+      notes << "disabled" if r["enabled"] == false
+      notes << "cap #{r["cap"]}%" if r["cap"]
+      notes << usage_text(r) if live && r["enabled"] != false
+      notes << "#{r["served"]} calls" if live && r["served"].to_i.positive?
+      notes << "unavailable until #{Time.parse(r["limited_until"]).localtime.strftime("%a %H:%M")}" if r["limited_until"]
+      notes << r["error"] if r["error"]
+      mark = live && r["name"] == live["next_account"] ? "▸" : " "
+      puts "#{mark} #{r["name"].ljust(width)}  #{r["login"]}#{" · #{notes.join(" · ")}" if notes.any?}"
+    end
+    puts
+    puts live ? "▸ marks the account the next new conversation goes to." : "The proxy isn't running on #{client_host}:#{PORT}, so usage is unknown."
+  end
+
+  def usage_text(row)
+    windows = row["windows"].to_h.map do |name, w|
+      at = Time.at(w["resets_at"].to_i)
+      "#{{ "five_hour" => "5h", "seven_day" => "week" }.fetch(name, name)} #{(w["utilization"].to_f * 100).round}% (resets #{at.strftime(at - Time.now < 86_400 ? "%H:%M" : "%a %H:%M")})"
+    end
+    windows.empty? ? "usage unknown until its first call" : "#{windows.join(", ")}, as of #{Time.parse(row["seen_at"]).localtime.strftime("%H:%M")}"
+  end
+
+  def add(args)
+    token_flag = args.delete("--token")
+    claude_code = args.delete("--claude-code")
+    name, token = args
+    settings = Config.load
+    name ||= next_name(settings)
+    fail!("Account #{name} already exists.") if settings["accounts"].any? { |a| a["name"] == name }
+    fail!("Account names use letters, digits, '.', '-' or '_', at most 32.") unless name.match?(Config::NAME)
+
+    account = if claude_code
+      fail!("Claude Code's own login is already account #{settings["accounts"].find { |a| a["type"] == "claude-code" }["name"]}.") if settings["accounts"].any? { |a| a["type"] == "claude-code" }
+      { "name" => name, "type" => "claude-code" }
+    elsif token_flag
+      token ||= ask_secret("Paste the token `claude setup-token` printed (it isn't shown): ")
+      fail!("No token given.") if token.to_s.strip.empty?
+      { "name" => name, "type" => "token", "token" => token.strip }
+    else
+      login(name)
+    end
+    Config.update { |s| s["accounts"] << account }
+    puts "Added account #{name} (#{Config.label(account)}). A running proxy starts using it within a second."
+  end
+
+  # Logs a new account in, in its own Claude Code config folder.
+  def login(name)
+    need_claude!
+    dir = File.join(Config::LOGINS_DIR, name)
+    fail!("#{dir} already exists. Remove it or pick another name.") if File.exist?(dir)
+
+    FileUtils.mkdir_p(dir, mode: 0o700)
+    puts "Log in to the Claude account for #{name} in the browser that opens."
+    system(login_env(dir), "claude", "auth", "login")
+    status = auth_status(dir)
+    unless status["loggedIn"]
+      FileUtils.rm_rf(dir)
+      fail!("That login didn't finish, so nothing was added.")
+    end
+    { "name" => name, "type" => "login", "dir" => dir, "email" => status["email"] }.compact
+  end
+
+  def remove(args)
+    yes = args.delete("--yes") || args.delete("-y")
+    account = account!(Config.load, args.first)
+    name = account["name"]
+    unless yes
+      fail!("Removing an account needs confirmation: run it in a terminal or pass --yes.") unless $stdin.tty?
+      print "Remove account #{name} (#{Config.label(account)})? [y/N] "
+      return puts("Kept it.") unless $stdin.gets.to_s.strip.downcase.start_with?("y")
+    end
+
+    Config.update do |s|
+      s["accounts"].reject! { |a| a["name"] == name }
+      s["mode"] = "auto" if s["mode"] == name
+    end
+    dir = account["dir"].to_s
+    if account["type"] == "login" && File.expand_path(dir).start_with?(Config::LOGINS_DIR + "/")
+      system(login_env(dir), "claude", "auth", "logout", out: File::NULL, err: File::NULL) if claude?
+      FileUtils.rm_rf(dir)
+    end
+    puts "Removed account #{name}."
+    puts "A token from `claude setup-token` stays valid until you revoke it in your Claude account settings." if account["type"] == "token"
+  end
+
+  def toggle(on, args)
+    name = account!(Config.load, args.first)["name"]
+    Config.update do |s|
+      account = s["accounts"].find { |a| a["name"] == name }
+      if on
+        account.delete("enabled")
+      else
+        account["enabled"] = false
+      end
+      s["mode"] = "auto" if !on && s["mode"] == name
+    end
+    puts on ? "Account #{name} takes new conversations again." : "Account #{name} gets no new conversations. Ones already on it move when they continue."
+  end
+
+  def cap(args)
+    name = account!(Config.load, args[0])["name"]
+    value = args[1].to_s.delete_suffix("%")
+    fail!("Usage: claude-proxy accounts cap NAME PERCENT (1-100, or off)") unless value == "off" || value.match?(/\A\d+\z/)
+
+    Config.update do |s|
+      account = s["accounts"].find { |a| a["name"] == name }
+      if value == "off"
+        account.delete("cap")
+      else
+        account["cap"] = value.to_i
+      end
+    end
+    puts value == "off" ? "Account #{name} has no cap." : "Account #{name} gets no new conversations once its 5-hour or weekly window passes #{value.to_i}%."
+  end
+
+  def order(args)
+    fail!("Usage: claude-proxy accounts order NAME...") if args.empty?
+
+    settings = Config.load
+    args.each { |n| account!(settings, n) }
+    saved = Config.update do |s|
+      first = args.map { |n| s["accounts"].find { |a| a["name"] == n } }.uniq
+      s["accounts"] = first + (s["accounts"] - first)
+    end
+    puts "Order: #{saved["accounts"].map { |a| a["name"] }.join(", ")}"
+  end
+
+  def use(args)
+    choice = args.first or fail!("Usage: claude-proxy use NAME|auto")
+    Config.update do |s|
+      unless choice == "auto"
+        account = account!(s, choice)
+        fail!("Account #{choice} is disabled. `claude-proxy accounts enable #{choice}` first.") unless Config.enabled?(account)
+      end
+      s["mode"] = choice
+    end
+    puts choice == "auto" ? "New conversations go by the strategy again." : "Every new conversation goes to account #{choice}, whatever its cap. `claude-proxy use auto` undoes this."
+  end
+
+  def strategy(args)
+    choice = args.first
+    fail!("Usage: claude-proxy strategy #{Config::STRATEGIES.join("|")}") unless Config::STRATEGIES.include?(choice)
+
+    saved = Config.update { |s| s["strategy"] = choice }
+    puts choice == "in-order" ? "New conversations use the accounts in list order, moving on when one is full or past its cap." : "New conversations go to the account with the most room left."
+    puts "(Account #{saved["mode"]} is pinned, so the strategy applies once you `claude-proxy use auto`.)" unless saved["mode"] == "auto"
+  end
+
+  def account!(settings, name)
+    fail!("Name an account: #{settings["accounts"].map { |a| a["name"] }.join(", ")}") if name.to_s.empty?
+
+    settings["accounts"].find { |a| a["name"] == name } || fail!("No account #{name}. Accounts: #{settings["accounts"].map { |a| a["name"] }.join(", ")}")
+  end
+
+  def next_name(settings)
+    taken = settings["accounts"].map { |a| a["name"] }
+    (1..).lazy.map(&:to_s).find { |n| !taken.include?(n) }
+  end
+
+  def ask_secret(prompt)
+    return $stdin.read unless $stdin.tty?
+
+    IO.console.getpass(prompt)
+  end
+
+  def login_env(dir)
+    { "CLAUDE_CONFIG_DIR" => dir, "CLAUDE_CODE_OAUTH_TOKEN" => nil, "ANTHROPIC_API_KEY" => nil }
+  end
+
+  def auth_status(dir)
+    out, = Open3.capture2(login_env(dir), "claude", "auth", "status", "--json")
+    JSON.parse(out)
+  rescue JSON::ParserError, SystemCallError
+    {}
+  end
+
+  def claude?
+    system("command -v claude > /dev/null 2>&1")
+  end
+
+  def need_claude!
+    fail!("claude-proxy needs Claude Code: https://claude.com/claude-code") unless claude?
+  end
+
+  def client_host
+    %w[0.0.0.0 ::].include?(HOST) ? "127.0.0.1" : HOST
+  end
+
+  # The running proxy's answer, or nil when none is running.
+  def request(method, path, body = nil)
+    require "net/http"
+    headers = { "content-type" => "application/json" }
+    headers["x-api-key"] = PASSWORD unless PASSWORD.empty?
+    http = Net::HTTP.new(client_host, PORT)
+    http.open_timeout = 2
+    res = method == :post ? http.post(path, JSON.generate(body), headers) : http.get(path, headers)
+    data = JSON.parse(res.body)
+    fail!("The proxy on #{client_host}:#{PORT} said: #{data.dig("error", "message")}") unless res.is_a?(Net::HTTPSuccess)
+    data
+  rescue Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Net::OpenTimeout
+    nil
+  end
+
+  def fail!(message)
+    warn message
+    exit 1
+  end
+end
+
+exit if CLI.run(ARGV)
+
+if PASSWORD.empty? && !%w[127.0.0.1 localhost ::1].include?(HOST)
+  abort "claude-proxy needs CLAUDE_PROXY_PASSWORD to listen on #{HOST}"
+end
+CLI.need_claude!
+begin
+  Accounts.load!
+rescue Config::Error => e
+  abort e.message
+end
+require "rack"
+require "rackup"
 
 # One Claude Code process: one conversation, kept between requests.
 class Session
@@ -629,9 +1080,13 @@ module ClaudeProxy
     Rack::Utils.secure_compare(given.to_s, PASSWORD)
   end
 
-  # GET shows the accounts; POST {"use": "2"} (or "auto") switches them.
+  # GET shows the accounts; POST {"use": "2"} (or "auto") or {"strategy":
+  # "in-order"} changes and saves the settings.
   def accounts(req)
-    Accounts.use(JSON.parse(req.body.read)["use"]) if req.post?
+    if req.post?
+      body = JSON.parse(req.body.read)
+      Accounts.set(use: body["use"], strategy: body["strategy"])
+    end
     json(200, Accounts.health)
   end
 
@@ -922,5 +1377,5 @@ $stdout.sync = true
 at_exit { Sessions.close_all }
 Thread.new { loop { sleep 30; Sessions.sweep } }
 puts "Claude proxy on http://#{HOST}:#{PORT}"
-puts "Accounts: #{Accounts::NAMES.map { |n| "#{n} (#{Accounts.login(n)})" }.join(", ")}; mode #{Accounts.health[:account_mode]}"
+puts Accounts.summary
 Rackup::Handler.get("puma").run(ClaudeProxy, Host: HOST, Port: PORT, Threads: "0:#{THREADS}", Silent: true, http_content_length_limit: MAX_BODY)
