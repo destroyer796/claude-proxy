@@ -215,6 +215,8 @@ module Accounts
   @mode = "auto"
   @strategy = "most-room"
   @last = nil
+  @active = nil
+  @active_at = nil
   @mtime = :unread
   @checked_at = nil
 
@@ -317,6 +319,15 @@ module Accounts
     probes.each { |t| t.join(PROBE_TIMEOUT + 5) }
   end
 
+  # Checks every enabled account now, from POST /accounts {"check": true}.
+  def check_all
+    probes = @lock.synchronize do
+      refresh
+      @accounts.select { |a| Config.enabled?(a) }.map { |a| @probing[a["name"]] ||= Thread.new { probe(a["name"]) } }
+    end
+    probes.each { |t| t.join(PROBE_TIMEOUT + 5) }
+  end
+
   # One tiny Haiku call on the account, for the rate_limit_event Claude Code
   # reports with it.
   def probe(name)
@@ -368,7 +379,7 @@ module Accounts
       s[:windows] = info["unifiedWindows"].to_h.transform_values { |w| { utilization: w["utilization"].to_f, resets_at: w["resetsAt"].to_i } } if info["unifiedWindows"]
       s[:seen_at] = Time.now
       s[:error] = nil
-      s[:limited_until] = limited_until(s[:windows], Time.now) if info["status"] == "rejected"
+      s[:limited_until] = info["status"] == "rejected" ? limited_until(s[:windows], Time.now) : nil
     end
   end
 
@@ -382,7 +393,11 @@ module Accounts
   end
 
   def served(name)
-    @lock.synchronize { state(name)[:served] += 1 }
+    @lock.synchronize do
+      state(name)[:served] += 1
+      @active = name
+      @active_at = Time.now
+    end
   end
 
   def health
@@ -393,6 +408,8 @@ module Accounts
         account_mode: @mode,
         strategy: @strategy,
         next_account: @mode == "auto" ? choose(now) : @mode,
+        last_account: @active,
+        last_used_at: @active_at&.utc&.iso8601,
         accounts: @accounts.map do |a|
           n = a["name"]
           s = state(n)
@@ -985,7 +1002,7 @@ module Sessions
   end
 
   def close_all
-    @lock.synchronize { @all.values.tap { @all.clear && @parked.clear } }.each(&:close)
+    @lock.synchronize { @all.values.tap { @all.clear && @parked.clear } }.map { |s| Thread.new { s.close } }.each(&:join)
   end
 
   def key(config, messages)
@@ -1158,11 +1175,13 @@ module ClaudeProxy
   end
 
   # GET shows the accounts; POST {"use": "2"} (or "auto") or {"strategy":
-  # "in-order"} changes and saves the settings.
+  # "in-order"} changes and saves the settings, and {"check": true} asks
+  # Claude Code about every enabled account's usage first.
   def accounts(req)
     if req.post?
       body = JSON.parse(req.body.read)
-      Accounts.set(use: body["use"], strategy: body["strategy"])
+      Accounts.set(use: body["use"], strategy: body["strategy"]) if body["use"] || body["strategy"]
+      Accounts.check_all if body["check"]
     end
     json(200, Accounts.health)
   end
@@ -1451,8 +1470,23 @@ module ClaudeProxy
 end
 
 $stdout.sync = true
-at_exit { Sessions.close_all }
+closing = nil
+at_exit { closing&.join; Sessions.close_all }
 Thread.new { loop { sleep 30; Sessions.sweep } }
 puts "Claude proxy on http://#{HOST}:#{PORT}"
 puts Accounts.summary
-Rackup::Handler.get("puma").run(ClaudeProxy, Host: HOST, Port: PORT, Threads: "0:#{THREADS}", Silent: true, http_content_length_limit: MAX_BODY)
+Rackup::Handler.get("puma").run(ClaudeProxy, Host: HOST, Port: PORT, Threads: "0:#{THREADS}", Silent: true, http_content_length_limit: MAX_BODY,
+                                force_shutdown_after: 5) do |launcher|
+  # Puma waits for every request to finish before it exits, and a tool call
+  # waits in its MCP request until the caller answers, which may be never. So
+  # on TERM or INT the sessions are closed first, which ends those requests,
+  # and then Puma stops as usual.
+  launcher.events.after_booted do
+    %w[TERM INT].each do |signal|
+      puma = Signal.trap(signal) do
+        closing ||= Thread.new { Sessions.close_all }
+        puma.call if puma.respond_to?(:call)
+      end
+    end
+  end
+end

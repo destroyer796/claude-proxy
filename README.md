@@ -117,6 +117,26 @@ Environment variables, or `KEY=value` lines in `~/.config/claude-proxy/.env`:
 | `CLAUDE_PROXY_THREADS` | `64` | Web server threads. |
 | `CLAUDE_PROXY_HOME` | `~/.config/claude-proxy` | Where accounts and settings live. |
 
+## OpenCode status line
+
+`opencode/` is a plugin for [OpenCode](https://opencode.ai)'s terminal UI. It adds a line under the prompt with the account in use and how full its windows are, plus the other accounts:
+
+```
+claude 2 5h 9% week 17% · 1 5h 94%
+```
+
+Numbers turn yellow at 70% and red at 90%. The account shown is the pinned one if there is one, otherwise the one the latest call went to, which is where a running conversation stays. `/proxy` (also in the command palette) lists every account's usage. Pick one to pin it, or `auto` to go back to the strategy. `ctrl+r` in that list checks every account's usage right away. None of this sends anything to the model.
+
+To turn it on, add the folder to `~/.config/opencode/cli.json`:
+
+```json
+{
+  "plugins": ["/home/you/.local/share/claude-proxy/opencode"]
+}
+```
+
+Write out your home folder, and use the path of your clone if you didn't use the install script. If the proxy isn't on the default address, or has a password, use the object form: `{ "package": "…/opencode", "options": { "url": "http://127.0.0.1:8789", "password": "…", "interval": 5 } }`. `interval` is how often the line refreshes, in seconds.
+
 ## What's different from the real API
 
 - `temperature`, `top_p`, `top_k` and `stop_sequences` are ignored.
