@@ -1,0 +1,5 @@
+{
+  "name": "claude-proxy",
+  "owner": { "name": "destroyer796" },
+  "plugins": [{ "name": "proxy-accounts", "source": "./claude-code" }]
+}

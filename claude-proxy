@@ -19,7 +19,18 @@
 #   asked for in the system prompt, not enforced. Models that think on their
 #   own still do with thinking off (the blocks are hidden but count toward
 #   max_tokens), and Claude Code adds its environment note and the account's
-#   organization instructions to every conversation.
+#   organization instructions to every conversation. It runs in the working
+#   directory the caller's prompt names, so that note agrees with the caller.
+# - Claude Code itself uses the proxy (`claude-proxy claude`) as its HTTPS
+#   proxy (Tunnel), which answers for api.anthropic.com with its own CA and
+#   sends the Messages API calls on unchanged with the chosen account's login
+#   (Upstream), so auto mode's server-side review and Remote Control work.
+#   /claude-code does the same for an ANTHROPIC_BASE_URL. Pointed at
+#   the root it goes through a Claude Code process like any caller: it gets
+#   the plan's rate limit headers, tools it loads with tool search reach the
+#   running process through MCP's list_changed, and the side requests it
+#   marks (CLAUDE_CODE_GATEWAY_HINT_HEADERS=1) don't take its conversation's
+#   process.
 # - Accounts and how new conversations are spread over them live in
 #   config.json in the config folder (~/.config/claude-proxy), written by the
 #   `claude-proxy accounts`, `use` and `strategy` commands. A running proxy
@@ -30,10 +41,14 @@ require "bundler/setup" if File.exist?(ENV["BUNDLE_GEMFILE"])
 require "digest"
 require "fileutils"
 require "io/console"
+require "io/wait"
 require "json"
+require "net/http"
 require "open3"
+require "openssl"
 require "securerandom"
 require "shellwords"
+require "socket"
 require "time"
 require "tmpdir"
 
@@ -65,7 +80,9 @@ USAGE_MAX_AGE = Integer(ENV.fetch("CLAUDE_PROXY_USAGE_MAX_AGE", 300))
 TURN_TIMEOUT = 600
 MAX_BODY = 32 * 1024 * 1024
 PASSWORD = ENV["CLAUDE_PROXY_PASSWORD"].to_s
+TUNNEL_PORT = Integer(ENV.fetch("CLAUDE_PROXY_TUNNEL_PORT", PORT + 1))
 TOOL_PREFIX = "mcp__tools__"
+CLAUDE_CODE_PATH = "/claude-code"
 SERVER_TOOLS = { "web_search" => "WebSearch", "web_fetch" => "WebFetch" }.freeze
 LOGIN_FAILED = %r{invalid api key|please run /login|not logged in|oauth token (has )?(expired|revoked|invalid)|invalid bearer token|authentication_error}i
 IGNORED = %w[temperature top_p top_k stop_sequences].freeze
@@ -310,6 +327,10 @@ module Accounts
     freshen(only: name) unless requested
     @lock.synchronize do
       refresh
+      # Its account has another login now (a new token): start it again there.
+      account = find(name)
+      next false if account && session.login && Config.identity(account) != session.login
+
       want = requested || (@mode == "auto" ? nil : @mode)
       want ? want == name : usable?(name, Time.now)
     end
@@ -349,6 +370,32 @@ module Accounts
       names.map { |n| @probing[n] ||= Thread.new { probe(n) } }
     end
     probes.each { |t| t.join(PROBE_TIMEOUT + 5) }
+  end
+
+  # The account's API credential: its token, or the access token of its
+  # Claude Code login, which a quick check (Claude Code refreshes the login as
+  # it answers) renews when it's about to expire.
+  REFRESH_BEFORE = 300
+
+  def token(name)
+    account = @lock.synchronize { refresh; find(name)&.dup } or raise ProxyError.new(503, "api_error", "account #{name} was removed")
+    return account["token"] if account["type"] == "token"
+    return ENV["CLAUDE_CODE_OAUTH_TOKEN"] if account["type"] == "claude-code" && !ENV["CLAUDE_CODE_OAUTH_TOKEN"].to_s.empty?
+
+    dir = account["type"] == "login" ? account["dir"] : ENV["CLAUDE_CONFIG_DIR"] || "~/.claude"
+    file = File.join(File.expand_path(dir), ".credentials.json")
+    login = read_login(file)
+    if login.nil? || login["expiresAt"].to_i / 1000 - Time.now.to_i < REFRESH_BEFORE
+      @lock.synchronize { @probing[name] ||= Thread.new { probe(name) } }.join(PROBE_TIMEOUT + 5)
+      login = read_login(file)
+    end
+    login&.dig("accessToken") or raise AccountUnavailable.new(401, "authentication_error", "account #{name} has no Claude Code login in #{file.sub(Dir.home, "~")}")
+  end
+
+  def read_login(file)
+    JSON.parse(File.read(file))["claudeAiOauth"]
+  rescue SystemCallError, JSON::ParserError
+    nil
   end
 
   # Checks every enabled account now, from POST /accounts {"check": true}.
@@ -409,10 +456,46 @@ module Accounts
     @lock.synchronize do
       s = state(name)
       s[:windows] = info["unifiedWindows"].to_h.transform_values { |w| { utilization: w["utilization"].to_f, resets_at: w["resetsAt"].to_i } } if info["unifiedWindows"]
+      s[:info] = info
       s[:seen_at] = Time.now
       s[:error] = nil
       s[:limited_until] = info["status"] == "rejected" ? limited_until(s[:windows], Time.now) : nil
     end
+  end
+
+  RATE_LIMIT = "anthropic-ratelimit-unified-"
+  WINDOW_NAMES = { "five_hour" => "5h", "seven_day" => "7d" }.freeze
+
+  # The API's rate limit headers for the account, rebuilt from what Claude
+  # Code last reported about it, so a Claude Code that calls this proxy shows
+  # the plan's usage as it does on its own.
+  def headers(name)
+    info = @lock.synchronize { state(name)[:info] } or return {}
+    h = { "status" => info["status"], "reset" => info["resetsAt"], "representative-claim" => info["rateLimitType"],
+          "overage-status" => info["overageStatus"], "overage-disabled-reason" => info["overageDisabledReason"] }
+    info["unifiedWindows"].to_h.each do |window, w|
+      short = WINDOW_NAMES[window] or next
+      h.merge!("#{short}-utilization" => w["utilization"], "#{short}-reset" => w["resetsAt"], "#{short}-status" => w["status"],
+               "#{short}-surpassed-threshold" => w["surpassedThreshold"])
+    end
+    h["usage-scopes"] = JSON.generate(info["usageScopes"]) if info["usageScopes"]
+    h.compact.to_h { |k, v| [ RATE_LIMIT + k, v.to_s ] }
+  end
+
+  # The other way: what the API's headers say, as Claude Code reports it.
+  def info(headers)
+    h = ->(k) { headers[RATE_LIMIT + k] }
+    return nil unless h.("status")
+
+    windows = WINDOW_NAMES.filter_map do |window, short|
+      next unless h.("#{short}-utilization")
+
+      [ window, { "utilization" => h.("#{short}-utilization").to_f, "resetsAt" => h.("#{short}-reset").to_i, "status" => h.("#{short}-status"),
+                  "surpassedThreshold" => h.("#{short}-surpassed-threshold")&.to_f }.compact ]
+    end
+    scopes = (JSON.parse(h.("usage-scopes")) rescue nil) if h.("usage-scopes")
+    { "status" => h.("status"), "resetsAt" => h.("reset")&.to_i, "rateLimitType" => h.("representative-claim"), "overageStatus" => h.("overage-status"),
+      "overageDisabledReason" => h.("overage-disabled-reason"), "unifiedWindows" => windows.to_h, "usageScopes" => scopes }.compact
   end
 
   def unavailable(name, status, message)
@@ -482,7 +565,8 @@ module Accounts
   def apply(settings, mtime)
     was = @accounts.to_h { |a| [ Config.identity(a), a["name"] ] }
     renamed = settings["accounts"].to_h { |a| [ was[Config.identity(a)], a["name"] ] }.reject { |old, new| old.nil? || old == new }
-    @state = settings["accounts"].to_h { |a| [ a["name"], @state[was[Config.identity(a)]] || blank ] }
+    before = @accounts.to_h { |a| [ a["name"], a ] }
+    @state = settings["accounts"].to_h { |a| [ a["name"], @state[was[Config.identity(a)]] || retokened(before[a["name"]], a) || blank ] }
     @accounts = settings["accounts"]
     @strategy = settings["strategy"]
     @mode = settings["mode"]
@@ -496,6 +580,19 @@ module Accounts
     @mtime = mtime
     $stdout.puts summary_unlocked if @loaded
     @loaded = true
+  end
+
+  # A token account given a new token keeps its call count and last usage,
+  # but not the old token's errors, and is checked again before it's chosen.
+  def retokened(before, after)
+    return nil unless before && before["type"] == "token" && after["type"] == "token"
+
+    @state[before["name"]]&.merge(error: nil, limited_until: nil, seen_at: nil, probed_at: nil)
+  end
+
+  # Which login an account is now (Config.identity); nil once it's gone.
+  def identity(name)
+    @lock.synchronize { find(name)&.then { |a| Config.identity(a) } }
   end
 
   def summary_unlocked
@@ -567,6 +664,73 @@ module Accounts
   end
 end
 
+# The proxy's own certificate authority, for the HTTPS proxy (Tunnel) to
+# answer as api.anthropic.com. It can sign for that one name and nothing else
+# (a critical name constraint), and only the Claude Code that `claude-proxy
+# claude` starts trusts it (NODE_EXTRA_CA_CERTS). The key stays in the config
+# folder, readable by you alone.
+module CA
+  module_function
+
+  HOST = "api.anthropic.com"
+  CERT = File.join(CONFIG_DIR, "ca.pem")
+  KEY = File.join(CONFIG_DIR, "ca.key")
+
+  def ensure!
+    return if File.file?(CERT) && File.file?(KEY)
+
+    FileUtils.mkdir_p(CONFIG_DIR, mode: 0o700)
+    File.open(File.join(CONFIG_DIR, ".ca.lock"), File::CREAT | File::RDWR, 0o600) do |lock|
+      lock.flock(File::LOCK_EX)
+      next if File.file?(CERT) && File.file?(KEY)
+
+      key = OpenSSL::PKey::EC.generate("prime256v1")
+      cert = certificate(key, "claude-proxy local CA (#{HOST} only)", 10 * 365) do |ef|
+        [ ef.create_extension("basicConstraints", "CA:TRUE,pathlen:0", true),
+          ef.create_extension("keyUsage", "keyCertSign,cRLSign", true),
+          ef.create_extension("nameConstraints", "permitted;DNS:#{HOST}", true) ]
+      end
+      cert.sign(key, "SHA256")
+      File.open("#{KEY}.tmp", "w", 0o600) { |f| f.write(key.to_pem) }
+      File.rename("#{KEY}.tmp", KEY)
+      File.write("#{CERT}.tmp", cert.to_pem)
+      File.rename("#{CERT}.tmp", CERT)
+    end
+  end
+
+  # A certificate for api.anthropic.com signed by the CA, and its key.
+  def leaf
+    ensure!
+    ca_key = OpenSSL::PKey.read(File.read(KEY))
+    ca = OpenSSL::X509::Certificate.new(File.read(CERT))
+    key = OpenSSL::PKey::EC.generate("prime256v1")
+    cert = certificate(key, HOST, 397, issuer: ca) do |ef|
+      [ ef.create_extension("basicConstraints", "CA:FALSE", true),
+        ef.create_extension("keyUsage", "digitalSignature", true),
+        ef.create_extension("extendedKeyUsage", "serverAuth"),
+        ef.create_extension("subjectAltName", "DNS:#{HOST}"),
+        ef.create_extension("authorityKeyIdentifier", "keyid") ]
+    end
+    cert.sign(ca_key, "SHA256")
+    [ cert, key, ca ]
+  end
+
+  def certificate(key, name, days, issuer: nil)
+    cert = OpenSSL::X509::Certificate.new
+    cert.version = 2
+    cert.serial = OpenSSL::BN.rand(64)
+    cert.subject = OpenSSL::X509::Name.new([ [ "CN", name ] ])
+    cert.issuer = issuer ? issuer.subject : cert.subject
+    cert.public_key = key
+    cert.not_before = Time.now - 86_400
+    cert.not_after = Time.now + days * 86_400
+    ef = OpenSSL::X509::ExtensionFactory.new(issuer || cert, cert)
+    cert.add_extension(ef.create_extension("subjectKeyIdentifier", "hash"))
+    yield(ef).each { |ext| cert.add_extension(ext) }
+    cert
+  end
+end
+
 # The commands besides running the proxy: `claude-proxy help` lists them.
 module CLI
   module_function
@@ -583,6 +747,8 @@ module CLI
       claude-proxy accounts add NAME --claude-code
                                             add Claude Code's own login back
       claude-proxy accounts rename OLD NEW  give an account another name
+      claude-proxy accounts token NAME [TOKEN]
+                                            give a token account a new token, keeping the rest
       claude-proxy accounts remove NAME     forget an account (asks first; --yes skips)
       claude-proxy accounts disable NAME    keep it but send it nothing new
       claude-proxy accounts enable NAME     send it conversations again
@@ -592,6 +758,8 @@ module CLI
       claude-proxy use auto                 let the strategy choose (the default)
       claude-proxy strategy most-room       new conversations go to the emptiest account
       claude-proxy strategy in-order        use accounts in list order, the next once one is full
+      claude-proxy claude [--account NAME] [ARGS...]
+                                            run Claude Code on this proxy (ARGS go to claude)
 
     Settings are saved in #{Config::PATH.sub(Dir.home, "~")} and a running proxy picks
     them up within a second. Environment settings (port, password, …) can go in
@@ -606,6 +774,7 @@ module CLI
     when "accounts" then accounts(rest)
     when "use" then use(rest)
     when "strategy" then strategy(rest)
+    when "claude" then claude(rest)
     else fail!("Unknown command #{command}. `claude-proxy help` lists the commands.")
     end
     true
@@ -626,6 +795,7 @@ module CLI
     when "cap" then cap(rest)
     when "order" then order(rest)
     when "rename", "mv" then rename(rest)
+    when "token" then retoken(rest)
     else fail!("Unknown accounts command #{sub}. `claude-proxy help` lists them.")
     end
   end
@@ -787,6 +957,24 @@ module CLI
     puts "Account #{old} is now #{new}. It keeps its usage and conversations; use the new name in `use`, `accounts` commands and the x-claude-account header."
   end
 
+  # A new token for a token account, from `claude setup-token`: it keeps its
+  # name, place, cap, pin and usage. Conversations on the old token start
+  # again on the new one with their history as text.
+  def retoken(args)
+    fail!("Usage: claude-proxy accounts token NAME [TOKEN]") unless args.size.between?(1, 2)
+
+    name, token = args
+    account = account!(Config.load, name)
+    fail!("Account #{name} is #{Config.label(account)}, not a token. Only token accounts take a new token.") unless account["type"] == "token"
+    token ||= ask_secret("Paste the new token `claude setup-token` printed (it isn't shown): ")
+    token = token.to_s.strip
+    fail!("No token given.") if token.empty?
+    return puts("Account #{name} already has that token.") if token == account["token"]
+
+    Config.update { |s| s["accounts"].find { |a| a["name"] == name }["token"] = token }
+    puts "Account #{name} has its new token, and keeps its name, place, cap and settings. A running proxy starts using it within a second, and checks its usage before it next chooses an account."
+  end
+
   def use(args)
     choice = args.first or fail!("Usage: claude-proxy use NAME|auto")
     Config.update do |s|
@@ -836,6 +1024,65 @@ module CLI
     {}
   end
 
+  # Runs Claude Code with this proxy as its HTTPS proxy (Tunnel). Claude Code
+  # still sees api.anthropic.com, so it keeps its own login (and with it the
+  # claude.ai connectors), its organization's settings and Remote Control,
+  # while the proxy answers for that host with its own CA and sends the
+  # Messages API calls on with the chosen account's login (Upstream). The
+  # account goes as the proxy user name, the password as the proxy password.
+  def claude(args)
+    need_claude!
+    account = nil
+    account = args[1] || fail!("--account needs a name") if args.first == "--account"
+    args = args.drop(2) if account
+    url = ENV["CLAUDE_PROXY_URL"].to_s.empty? ? "http://#{client_host}:#{PORT}" : ENV["CLAUDE_PROXY_URL"].chomp("/")
+    health = request(:get, "/health", base: url) or fail!("No claude-proxy is running at #{url}; start one with `claude-proxy`.")
+    port = health["https_proxy_port"] or fail!("The proxy at #{url} predates `claude-proxy claude` going through its HTTPS proxy; restart it.")
+    if account && health["accounts"] && health["accounts"].none? { |a| a["name"] == account }
+      fail!("There's no account #{account}. `claude-proxy accounts` lists them.")
+    end
+    user = account || "auto"
+    secret = PASSWORD.empty? ? "" : ":#{escape(PASSWORD)}"
+    proxy = "http://#{user}#{secret}@#{URI(url).host}:#{port}"
+    headers = ENV["ANTHROPIC_CUSTOM_HEADERS"].to_s.lines.map(&:strip).reject { |h| h.empty? || h =~ /\A(x-api-key|x-claude-account)\s*:/i }
+    no_proxy = (ENV["NO_PROXY"] || ENV["no_proxy"]).to_s.split(",").map(&:strip).reject { |h| h.empty? || bypasses?(h) }.join(",")
+    env = { "HTTPS_PROXY" => proxy, "https_proxy" => proxy, "NO_PROXY" => no_proxy, "no_proxy" => no_proxy,
+            "NODE_EXTRA_CA_CERTS" => ca_file(url), "CLAUDE_PROXY_URL" => url,
+            "ANTHROPIC_CUSTOM_HEADERS" => headers.join("\n"), "ANTHROPIC_BASE_URL" => nil, "ANTHROPIC_API_KEY" => nil, "ANTHROPIC_AUTH_TOKEN" => nil }
+    exec(env.transform_values { |v| v.to_s.empty? ? nil : v }, "claude", *args)
+  end
+
+  # Whether a NO_PROXY entry would send api.anthropic.com around the proxy.
+  def bypasses?(entry)
+    domain = entry.sub(/:\d+\z/, "").sub(/\A\*?\./, "")
+    entry == "*" || CA::HOST == domain || CA::HOST.end_with?(".#{domain}")
+  end
+
+  def escape(text)
+    text.gsub(/[^A-Za-z0-9._~-]/) { |c| c.bytes.map { |b| format("%%%02X", b) }.join }
+  end
+
+  # The certificates Claude Code should trust: the proxy's CA, which it serves
+  # at /ca.pem, plus any NODE_EXTRA_CA_CERTS of yours.
+  def ca_file(url)
+    pem = Net::HTTP.get_response(URI("#{url}/ca.pem"))
+    fail!("The proxy at #{url} didn't give its CA certificate (#{pem.code}).") unless pem.is_a?(Net::HTTPSuccess)
+    pem = pem.body
+    file = File.file?(CA::CERT) && File.read(CA::CERT) == pem ? CA::CERT : nil
+    unless file
+      uri = URI(url)
+      file = File.join(CONFIG_DIR, "ca-#{uri.hostname}-#{uri.port}.pem")
+      FileUtils.mkdir_p(CONFIG_DIR, mode: 0o700)
+      File.write(file, pem) unless File.file?(file) && File.read(file) == pem
+    end
+    own = ENV["NODE_EXTRA_CA_CERTS"].to_s
+    return file if own.empty? || own == file || !File.file?(own)
+
+    both = File.join(CONFIG_DIR, "ca-and-yours.pem")
+    File.write(both, File.read(own).chomp + "\n" + File.read(file))
+    both
+  end
+
   def claude?
     system("command -v claude > /dev/null 2>&1")
   end
@@ -849,15 +1096,17 @@ module CLI
   end
 
   # The running proxy's answer, or nil when none is running.
-  def request(method, path, body = nil)
+  def request(method, path, body = nil, base: "http://#{client_host}:#{PORT}")
     require "net/http"
     headers = { "content-type" => "application/json" }
     headers["x-api-key"] = PASSWORD unless PASSWORD.empty?
-    http = Net::HTTP.new(client_host, PORT)
+    uri = URI(base)
+    http = Net::HTTP.new(uri.hostname, uri.port)
+    http.use_ssl = uri.scheme == "https"
     http.open_timeout = 2
     res = method == :post ? http.post(path, JSON.generate(body), headers) : http.get(path, headers)
     data = JSON.parse(res.body)
-    fail!("The proxy on #{client_host}:#{PORT} said: #{data.dig("error", "message")}") unless res.is_a?(Net::HTTPSuccess)
+    fail!("The proxy on #{uri.host}:#{uri.port} said: #{data.dig("error", "message")}") unless res.is_a?(Net::HTTPSuccess)
     data
   rescue Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Net::OpenTimeout
     nil
@@ -880,6 +1129,16 @@ begin
 rescue Config::Error => e
   abort e.message
 end
+# Started from a `claude-proxy claude` session, the proxy would otherwise send
+# its own calls to the API, and its Claude Code processes', back to itself.
+%w[HTTPS_PROXY https_proxy].each do |key|
+  uri = URI(ENV[key].to_s) rescue next
+  next unless uri.port == TUNNEL_PORT && (%w[127.0.0.1 localhost ::1 [::1] 0.0.0.0].include?(uri.host) || uri.host == HOST)
+
+  ENV.delete(key)
+  ENV.delete("NODE_EXTRA_CA_CERTS")
+end
+CA.ensure!
 require "rack"
 require "rackup"
 
@@ -888,34 +1147,69 @@ class Session
   # Claude Code attaches files named by @path in the last text block of a
   # user turn, so that block is always this one and never the caller's text.
   END_OF_INPUT = { "type" => "text", "text" => "(End of input.)" }.freeze
+  # How long a changed tool list may take to reach Claude Code.
+  RETOOL_TIMEOUT = 10
 
-  attr_reader :id, :config, :pending
-  attr_accessor :key, :touched_at, :result, :account
+  attr_reader :id, :config, :pending, :tools
+  attr_accessor :key, :touched_at, :result, :account, :login
 
   def initialize(config, account)
     @id = SecureRandom.uuid
     @config = config
+    @tools = config[:tools]
     @account = account
     @events = Queue.new
     @results = {}
     @pending = []
+    @streams = []
+    @listed = 0
     @closed = false
     @lock = Mutex.new
     @cond = ConditionVariable.new
     @touched_at = Time.now
     @dir = Dir.mktmpdir("claude-proxy")
-    @stdin, stdout, stderr, @wait = Open3.popen3(env, *args, chdir: @dir)
+    # Claude Code tells the model its working directory, so it starts in the
+    # caller's when the caller named one.
+    @stdin, stdout, stderr, @wait = Open3.popen3(env, *args, chdir: config[:cwd] || @dir)
     @err = Thread.new { stderr.read rescue "" }
+    @sent = 0
+    @replayed = 0
     Thread.new do
-      stdout.each_line { |line| (event = JSON.parse(line) rescue nil) && @events << event }
+      stdout.each_line do |line|
+        event = JSON.parse(line) rescue next
+        if event["type"] == "user" && event["isReplay"]
+          @lock.synchronize { @replayed += 1; @cond.broadcast }
+        else
+          @events << event
+        end
+      end
       @events << { "type" => "eof" }
+      @lock.synchronize { @cond.broadcast }
     end
   end
 
   def say(content)
     @pending = []
+    send_user(content)
+  end
+
+  # Content that came with the caller's tool results but isn't one of them,
+  # such as reminders: a message of its own in the same turn, so the model
+  # doesn't read it as what a tool returned. Claude Code takes a message sent
+  # during a tool call into that turn once it has read it, which it confirms,
+  # so the results wait for that.
+  def add(content)
+    seen = send_user(content)
+    @lock.synchronize do
+      deadline = Time.now + 5
+      @cond.wait(@lock, deadline - Time.now) until @replayed >= seen || !@wait.alive? || Time.now >= deadline
+    end
+  end
+
+  def send_user(content)
     @stdin.puts(JSON.generate(type: "user", message: { role: "user", content: content + [ END_OF_INPUT ] }))
     @stdin.flush
+    @lock.synchronize { @sent += 1 }
   rescue Errno::EPIPE, IOError
     raise ProxyError.new(500, "api_error", failure)
   end
@@ -942,6 +1236,42 @@ class Session
     end
   end
 
+  # Gives the process a changed tool list, such as one with a tool the caller
+  # loaded with tool search. Claude Code lists the tools again when the MCP
+  # server says they changed, which needs the stream it keeps open for that;
+  # false when there is none or Claude Code didn't ask in time.
+  def retool(tools)
+    @lock.synchronize do
+      return true if tools == @tools
+      return false if @streams.empty? || @closed
+
+      @tools = tools
+      seen = @listed
+      @streams.each { |q| q << :changed }
+      deadline = Time.now + RETOOL_TIMEOUT
+      @cond.wait(@lock, deadline - Time.now) until @listed > seen || @closed || Time.now >= deadline
+      @listed > seen
+    end
+  end
+
+  # The tools, for Claude Code's tools/list request.
+  def list_tools
+    @lock.synchronize do
+      @listed += 1
+      @cond.broadcast
+      @tools
+    end
+  end
+
+  # A queue for one open GET stream of MCP notifications, or nil once closed.
+  def listen
+    @lock.synchronize { @closed ? nil : Queue.new.tap { |q| @streams << q } }
+  end
+
+  def unlisten(queue)
+    @lock.synchronize { @streams.delete(queue) }
+  end
+
   def pop
     @events.pop(timeout: TURN_TIMEOUT)
   end
@@ -962,6 +1292,7 @@ class Session
 
       @closed = true
       @cond.broadcast
+      @streams.each { |q| q << :close }
     end
     @stdin.close unless @stdin.closed?
     Process.kill("TERM", @wait.pid) if @wait.alive?
@@ -983,9 +1314,14 @@ class Session
 
   def args
     allowed = @config[:server_tools].dup
+    # One argument can't pass 128 KiB on Linux, and Claude Code's auto mode
+    # classifier sends a system prompt longer than that.
+    system_file = File.join(@dir, "system-prompt.md")
+    File.write(system_file, @config[:system])
     list = [ "claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
              "--model", @config[:model], "--tools", @config[:server_tools].join(","), "--strict-mcp-config", "--setting-sources", "",
-             "--settings", JSON.generate(settings), "--disable-slash-commands", "--no-session-persistence", "--system-prompt", @config[:system] ]
+             "--settings", JSON.generate(settings), "--disable-slash-commands", "--no-session-persistence", "--system-prompt-file", system_file,
+             "--replay-user-messages" ]
     if @config[:tools].any?
       list += [ "--mcp-config", JSON.generate(mcpServers: { tools: { type: "http", url: "http://127.0.0.1:#{PORT}/mcp/#{@id}", headers: mcp_headers } }) ]
       allowed << "mcp__tools"
@@ -1074,8 +1410,9 @@ module Sessions
     @lock.synchronize { @all.values.tap { @all.clear && @parked.clear } }.map { |s| Thread.new { s.close } }.each(&:join)
   end
 
+  # Without the tools: a session takes a changed tool list (Session#retool).
   def key(config, messages)
-    Digest::SHA256.hexdigest(JSON.generate([ config, normalize(messages) ]))
+    Digest::SHA256.hexdigest(JSON.generate([ config.except(:tools), normalize(messages) ]))
   end
 
   # What a conversation says, without what callers echo back differently
@@ -1299,10 +1636,404 @@ module Convert
       when "image"
         src = c["source"].to_h
         src["type"] == "base64" ? { type: "image", data: src["data"], mimeType: src["media_type"] } : { type: "text", text: "[image: #{src["url"]}]" }
+      when "tool_reference" then { type: "text", text: "The #{c["tool_name"]} tool is loaded and can be called now." }
       else { type: "text", text: JSON.generate(c) }
       end
     end
     { content: content.empty? ? [ { type: "text", text: "" } ] : content, isError: block["is_error"] ? true : false }
+  end
+
+  # Tools with defer_loading stay hidden until a tool_reference in a
+  # tool_result (from the caller's tool search) names them, as in the API.
+  def loaded_tools(messages)
+    messages.flat_map { |m| m.is_a?(Hash) ? blocks(m["content"]) : [] }
+            .select { |b| b["type"] == "tool_result" }
+            .flat_map { |b| blocks(b["content"]) }
+            .filter_map { |c| c["tool_name"] if c["type"] == "tool_reference" }
+  end
+
+  WORKDIR = %r{(?:^|[ \t(])(?:Primary )?[Ww]orking directory:[ \t]*`?(/[^\n`]*?)`?[ \t]*$}
+
+  # The working directory the caller tells the model about, as Claude Code
+  # ("Primary working directory: …"), OpenCode and claude-chat ("Working
+  # directory: …") do, when it exists here.
+  def workdir(body)
+    opening = Array(body["messages"]).take_while { |m| !m.is_a?(Hash) || m["role"] != "assistant" }
+    texts = Array(body["system"]).map { |b| b.is_a?(Hash) ? b["text"] : b } +
+            opening.flat_map { |m| m.is_a?(Hash) ? blocks(m["content"]).filter_map { |b| b["text"] if b["type"] == "text" } : [] }
+    texts.each { |t| t.to_s.scan(WORKDIR) { |(dir)| return dir if File.directory?(dir) } }
+    nil
+  end
+end
+
+# Claude Code's own requests, under /claude-code, go straight on to the API
+# with the chosen account's login, instead of to a Claude Code process here.
+# Claude Code then works as it does without the proxy: auto mode's
+# server-side review (it needs Claude Code's own request and tool call IDs),
+# prompt caching, tool search and the plan's rate limit headers all come from
+# the API itself. Only Claude Code may use it; other clients get /v1/messages.
+# A conversation (Claude Code's session ID) stays on its account as other
+# conversations do, and a request an account turns away (rate limited or
+# logged out) before any reply moves to another one.
+module Upstream
+  module_function
+
+  PREFIX = CLAUDE_CODE_PATH
+  PATHS = %w[/v1/messages /v1/messages/count_tokens].freeze
+  API = URI("https://api.anthropic.com")
+  # About this hop, or the caller's credentials and this proxy's own.
+  DROP = %w[host version connection keep-alive te upgrade transfer-encoding content-length accept-encoding authorization x-api-key x-claude-account].freeze
+  RESPONSE_DROP = %w[connection keep-alive transfer-encoding content-length content-encoding].freeze
+  STICKY_FOR = 6 * 3600
+  Held = Struct.new(:account, :login)
+  @sessions = {}
+  @lock = Mutex.new
+
+  def call(req)
+    path = req.path.delete_prefix(PREFIX)
+    return [ 200, {}, [] ] if req.head? && path == "/api/hello"
+    raise ProxyError.new(404, "not_found_error", "#{PREFIX} serves POST #{PATHS.join(" and ")}") unless req.post? && PATHS.include?(path)
+    unless req.user_agent.to_s.start_with?("claude-cli/")
+      raise ProxyError.new(403, "permission_error", "#{PREFIX} is for Claude Code; other clients use POST /v1/messages")
+    end
+
+    body = req.body.read
+    target = req.query_string.to_s.empty? ? path : "#{path}?#{req.query_string}"
+    headers = forwarded(req.env)
+    requested = Accounts.check(req.get_header("HTTP_X_CLAUDE_ACCOUNT"))
+    sid = req.get_header("HTTP_X_CLAUDE_CODE_SESSION_ID").to_s
+    model = (JSON.parse(body)["model"] rescue nil)
+    name = account_for(sid, requested)
+    tried = []
+    started = Time.now
+    loop do
+      begin
+        status, reply_headers, reply = open(name, target, headers, body)
+      rescue AccountUnavailable => e
+        status, reply_headers, reply = e.status, { "content-type" => "application/json" }, [ JSON.generate(type: "error", error: { type: e.type, message: e.message }) ]
+      end
+      (info = Accounts.info(reply_headers)) && Accounts.record(name, info)
+      # A 429 that isn't the plan's limit (such as for Claude Code's usage
+      # probe, which the API declines on a login) says nothing of the account.
+      full = status == 429 && reply_headers["#{Accounts::RATE_LIMIT}status"] == "rejected"
+      if [ 401, 403 ].include?(status) || full
+        text = reply.each.to_a.join
+        Accounts.unavailable(name, status, (JSON.parse(text).dig("error", "message") rescue text))
+        tried << name
+        other = Accounts.fallback(name, requested)
+        if other && !tried.include?(other)
+          $stdout.puts "moving a Claude Code request from account #{name} to #{other}"
+          remember(sid, name = other)
+          next
+        end
+        reply = [ text ]
+      end
+      Accounts.served(name)
+      $stdout.puts "claude-code #{model} account #{name} #{status} #{(Time.now - started).round(1)}s"
+      return [ status, reply_headers, reply ]
+    end
+  end
+
+  # The account for a request: the one its conversation is on, while that one
+  # is still usable, or the strategy's choice.
+  def account_for(sid, requested)
+    return requested if requested
+
+    held = @lock.synchronize { sweep; @sessions[sid] }
+    name = held && Accounts.keep?(Held.new(held[:name], held[:login]), nil) ? held[:name] : Accounts.pick(nil)
+    remember(sid, name)
+    name
+  end
+
+  # With the login it's on, so a new token for the account starts it again.
+  def remember(sid, name)
+    return if sid.empty?
+
+    login = Accounts.identity(name)
+    @lock.synchronize { @sessions[sid] = { name: name, login: login, at: Time.now } }
+  end
+
+  def sweep
+    @sessions.delete_if { |_, s| Time.now - s[:at] > STICKY_FOR }
+  end
+
+  def forwarded(env)
+    env.filter_map do |k, v|
+      next unless k.start_with?("HTTP_") || k == "CONTENT_TYPE"
+
+      name = k.delete_prefix("HTTP_").downcase.tr("_", "-")
+      [ name, v ] unless DROP.include?(name)
+    end.to_h
+  end
+
+  # Sends the request on with the account's login, and returns once the
+  # API's status and headers are in; the body follows as it arrives.
+  def open(name, target, headers, body)
+    token = Accounts.token(name)
+    queue = Queue.new
+    thread = Thread.new do
+      Net::HTTP.start(API.host, API.port, use_ssl: true, open_timeout: 15, read_timeout: TURN_TIMEOUT, write_timeout: 120) do |http|
+        post = Net::HTTP::Post.new(target, headers.merge("authorization" => "Bearer #{token}", "accept-encoding" => "identity"))
+        post.body = body
+        http.request(post) do |res|
+          queue << res
+          res.read_body { |chunk| queue << chunk }
+        end
+      end
+      queue << :done
+    rescue StandardError => e
+      queue << e
+    end
+    first = queue.pop(timeout: TURN_TIMEOUT)
+    raise ProxyError.new(504, "api_error", "the API took longer than #{TURN_TIMEOUT}s") if first.nil?
+    raise ProxyError.new(502, "api_error", "couldn't reach the API: #{first.message}") if first.is_a?(Exception)
+
+    [ first.code.to_i, first.each_header.reject { |k, _| RESPONSE_DROP.include?(k) }.to_h, Reply.new(queue, thread) ]
+  end
+
+  # The API's reply body, passed on as it arrives. A reply cut short ends
+  # early, which Claude Code treats as a dropped connection and retries.
+  class Reply
+    def initialize(queue, thread)
+      @queue = queue
+      @thread = thread
+    end
+
+    def each
+      return to_enum(:each) unless block_given?
+
+      while (item = @queue.pop(timeout: TURN_TIMEOUT))
+        break if item == :done
+        if item.is_a?(Exception)
+          $stdout.puts "a Claude Code reply was cut short: #{item.message[0, 200]}"
+          break
+        end
+        yield item
+      end
+    end
+
+    def close
+      @thread.kill if @thread.alive?
+    end
+  end
+end
+
+# An HTTPS proxy on its own port (TUNNEL_PORT; Puma won't take CONNECT),
+# which `claude-proxy claude` gives Claude Code as HTTPS_PROXY. It answers for
+# api.anthropic.com itself, with a certificate from the proxy's CA (see CA):
+# the Messages API calls go to Upstream, as they would at /claude-code, and
+# everything else (Remote Control, the organization's settings, usage) goes on
+# to the API as it came, on its own connection. Other hosts are tunnelled
+# untouched. The proxy user name picks the account ("auto" for the strategy),
+# and the proxy password is the proxy's password.
+module Tunnel
+  module_function
+
+  HEAD_LIMIT = 64 * 1024
+  IDLE = 300
+  HOP = %w[connection keep-alive proxy-connection proxy-authorization x-claude-account].freeze
+
+  def start
+    cert, key, ca = CA.leaf
+    @context = OpenSSL::SSL::SSLContext.new
+    @context.cert = cert
+    @context.key = key
+    @context.extra_chain_cert = [ ca ]
+    @context.min_version = OpenSSL::SSL::TLS1_2_VERSION
+    @context.alpn_select_cb = ->(_offered) { "http/1.1" }
+    server = TCPServer.new(HOST, TUNNEL_PORT)
+    Thread.new do
+      loop do
+        client = server.accept
+        Thread.new(client) { |c| serve(c) }
+      rescue IOError, SystemCallError => e
+        $stdout.puts "HTTPS proxy: #{e.message}"
+        sleep 0.1
+      end
+    end
+    puts "HTTPS proxy for `claude-proxy claude` on #{HOST}:#{TUNNEL_PORT}"
+  rescue SystemCallError => e
+    puts "No HTTPS proxy, so no `claude-proxy claude`: #{HOST}:#{TUNNEL_PORT}: #{e.message}"
+  end
+
+  def serve(client)
+    line, headers = head(client)
+    return unless line
+    method, target, = line.split(" ", 3)
+    return refuse(client, 405, "This port is claude-proxy's HTTPS proxy and only takes CONNECT.") unless method == "CONNECT"
+
+    host, port = target.to_s.match(/\A\[?([^\]]+?)\]?:(\d+)\z/)&.captures
+    return refuse(client, 400, "CONNECT needs host:port.") unless host
+
+    user, given = credentials(headers["proxy-authorization"])
+    unless PASSWORD.empty? || [ given, unescape(given.to_s) ].any? { |g| Rack::Utils.secure_compare(g.to_s, PASSWORD) }
+      return refuse(client, 407, "Wrong or missing password.", "proxy-authenticate" => 'Basic realm="claude-proxy"')
+    end
+
+    if host == CA::HOST && port == "443"
+      client.write("HTTP/1.1 200 Connection established\r\n\r\n")
+      intercept(client, user.to_s.empty? || user == "auto" ? nil : unescape(user))
+    else
+      begin
+        upstream = Socket.tcp(host, Integer(port), connect_timeout: 15)
+      rescue SystemCallError, SocketError => e
+        return refuse(client, 502, "Couldn't reach #{target}: #{e.message}")
+      end
+      client.write("HTTP/1.1 200 Connection established\r\n\r\n")
+      pipe(client, upstream)
+    end
+  rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+    nil
+  ensure
+    client.close unless client.closed?
+  end
+
+  # Requests on a connection Claude Code opened to api.anthropic.com.
+  def intercept(client, account)
+    ssl = OpenSSL::SSL::SSLSocket.new(client, @context)
+    ssl.sync_close = true
+    ssl.sync = true
+    ssl.accept
+    loop do
+      break unless ssl.pending.positive? || client.wait_readable(IDLE)
+
+      line, headers, raw = head(ssl)
+      break unless line
+      method, target, version = line.split(" ", 3)
+      path, query = target.to_s.split("?", 2)
+      unless method == "POST" && Upstream::PATHS.include?(path)
+        return pass(ssl, line, raw, headers)
+      end
+
+      body = body(ssl, headers)
+      close = version != "HTTP/1.1" || headers["connection"].to_s.downcase.include?("close")
+      answer(ssl, path, query, headers, body, account, close)
+      break if close
+    end
+  ensure
+    ssl&.close
+  end
+
+  # A Messages API call, answered by Upstream with the chosen account.
+  def answer(ssl, path, query, headers, body, account, close)
+    env = { "REQUEST_METHOD" => "POST", "SCRIPT_NAME" => "", "PATH_INFO" => Upstream::PREFIX + path, "QUERY_STRING" => query.to_s,
+            "SERVER_NAME" => CA::HOST, "SERVER_PORT" => "443", "rack.url_scheme" => "https", "rack.input" => StringIO.new(body) }
+    headers.each do |name, value|
+      next if HOP.include?(name) || name == "content-length" || name == "transfer-encoding"
+
+      env[name == "content-type" ? "CONTENT_TYPE" : "HTTP_#{name.upcase.tr("-", "_")}"] = value
+    end
+    env["HTTP_X_CLAUDE_ACCOUNT"] = account if account
+    status, reply_headers, reply = begin
+      Upstream.call(Rack::Request.new(env))
+    rescue ProxyError => e
+      ClaudeProxy.error(e.status, e.type, e.message)
+    end
+    lines = reply_headers.map { |k, v| "#{k}: #{v}\r\n" }.join
+    ssl.write("HTTP/1.1 #{status} #{Rack::Utils::HTTP_STATUS_CODES[status]}\r\n#{lines}transfer-encoding: chunked\r\n#{"connection: close\r\n" if close}\r\n")
+    reply.each { |chunk| ssl.write("#{chunk.bytesize.to_s(16)}\r\n#{chunk}\r\n") unless chunk.empty? }
+    ssl.write("0\r\n\r\n")
+  ensure
+    reply.close if reply.respond_to?(:close)
+  end
+
+  # Anything else goes to the API as it is, and the connection ends with its
+  # reply (or carries on as a WebSocket), so the next Messages API call comes
+  # here again.
+  def pass(ssl, line, raw, headers)
+    upgrade = headers["connection"].to_s.downcase.include?("upgrade")
+    raw = raw.reject { |l| (name = l[/\A[^:]+/].to_s.strip.downcase) == "x-claude-account" || name == "proxy-authorization" || (!upgrade && HOP.include?(name)) }
+    raw << "connection: close" unless upgrade
+    tcp = Socket.tcp(CA::HOST, 443, connect_timeout: 15)
+    context = OpenSSL::SSL::SSLContext.new
+    context.set_params(verify_mode: OpenSSL::SSL::VERIFY_PEER)
+    context.alpn_protocols = [ "http/1.1" ]
+    api = OpenSSL::SSL::SSLSocket.new(tcp, context)
+    api.hostname = CA::HOST
+    api.sync_close = true
+    api.sync = true
+    api.connect
+    api.post_connection_check(CA::HOST)
+    api.write("#{line}\r\n#{raw.map { |l| "#{l}\r\n" }.join}\r\n")
+    pipe(ssl, api)
+  rescue SystemCallError, SocketError, OpenSSL::SSL::SSLError => e
+    refuse(ssl, 502, "Couldn't reach #{CA::HOST}: #{e.message}")
+  end
+
+  # Copies both ways until either side is done, then closes both.
+  def pipe(a, b)
+    done = Queue.new
+    threads = [ [ a, b ], [ b, a ] ].map do |from, to|
+      Thread.new do
+        loop { to.write(from.readpartial(64 * 1024)) }
+      rescue EOFError, IOError, SystemCallError, OpenSSL::SSL::SSLError
+        nil
+      ensure
+        done << true
+      end
+    end
+    done.pop
+    [ a, b ].each { |io| io.close rescue nil }
+    threads.each { |t| t.join(2) || t.kill }
+  end
+
+  # The request line, the headers by lowercase name, and the header lines.
+  def head(io)
+    line = io.gets("\r\n", HEAD_LIMIT) or return
+    raw = []
+    size = line.bytesize
+    while (l = io.gets("\r\n", HEAD_LIMIT)) && l != "\r\n"
+      size += l.bytesize
+      raise IOError, "request head too large" if size > HEAD_LIMIT
+
+      raw << l.chomp("\r\n")
+    end
+    headers = {}
+    raw.each do |l|
+      name, value = l.split(":", 2)
+      key = name.to_s.strip.downcase
+      headers[key] = headers[key] ? "#{headers[key]}, #{value.to_s.strip}" : value.to_s.strip
+    end
+    [ line.chomp("\r\n"), headers, raw ]
+  end
+
+  def body(io, headers)
+    if headers["transfer-encoding"].to_s.downcase.include?("chunked")
+      out = +""
+      while (size = io.gets("\r\n", 1024).to_s.split(";").first.to_i(16)).positive?
+        raise IOError, "request body too large" if out.bytesize + size > MAX_BODY
+
+        out << io.read(size)
+        io.read(2)
+      end
+      while (l = io.gets("\r\n", HEAD_LIMIT)) && l != "\r\n"; end
+      out
+    else
+      size = headers["content-length"].to_i
+      raise IOError, "request body too large" if size > MAX_BODY
+
+      size.positive? ? io.read(size) : ""
+    end
+  end
+
+  def unescape(text)
+    text.gsub(/%(\h\h)/) { Regexp.last_match(1).hex.chr }
+  end
+
+  def credentials(header)
+    scheme, value = header.to_s.split(" ", 2)
+    return [] unless scheme.to_s.casecmp?("basic")
+
+    value.to_s.unpack1("m").to_s.split(":", 2)
+  end
+
+  def refuse(io, status, message, extra = {})
+    body = JSON.generate(type: "error", error: { type: status == 407 ? "authentication_error" : "api_error", message: message })
+    lines = { "content-type" => "application/json", "content-length" => body.bytesize, "connection" => "close" }.merge(extra).map { |k, v| "#{k}: #{v}\r\n" }.join
+    io.write("HTTP/1.1 #{status} #{Rack::Utils::HTTP_STATUS_CODES[status]}\r\n#{lines}\r\n#{body}")
+    nil
+  rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+    nil
   end
 end
 
@@ -1350,8 +2081,11 @@ module ClaudeProxy
   def call(env)
     req = Rack::Request.new(env)
     return json(200, authorized?(req) ? health : { ok: true }) if req.get? && req.path == "/health"
+    # Only the certificate, which is public; its key never leaves the folder.
+    return [ 200, { "content-type" => "application/x-pem-file" }, [ File.read(CA::CERT) ] ] if req.get? && req.path == "/ca.pem"
     return error(401, "authentication_error", "Wrong or missing password") unless authorized?(req)
     return mcp(req, Regexp.last_match(1)) if req.path =~ %r{\A/mcp/([\w-]+)\z}
+    return Upstream.call(req) if req.path.start_with?("#{Upstream::PREFIX}/")
     # A web page can't send JSON here without the browser asking first (and
     # the proxy never agrees), so it can't change the accounts.
     if req.path.start_with?("/accounts") && !req.get? && req.media_type != "application/json"
@@ -1362,7 +2096,7 @@ module ClaudeProxy
     return login(req, Regexp.last_match(1)) if req.path =~ %r{\A/accounts/login(?:/([\w-]+))?\z}
     return error(404, "not_found_error", "Only POST /v1/messages is served") unless req.post? && req.path == "/v1/messages"
 
-    messages(JSON.parse(req.body.read), Accounts.check(req.get_header("HTTP_X_CLAUDE_ACCOUNT")))
+    messages(JSON.parse(req.body.read), Accounts.check(req.get_header("HTTP_X_CLAUDE_ACCOUNT")), req.get_header("HTTP_X_CLAUDE_CODE_REQUEST_CLASS"))
   rescue JSON::ParserError => e
     error(400, "invalid_request_error", e.message)
   rescue ProxyError => e
@@ -1427,12 +2161,18 @@ module ClaudeProxy
     error(400, "invalid_request_error", e.message)
   end
 
-  def messages(body, requested)
+  # Requests Claude Code marks as side work (session titles, suggestions,
+  # classifiers, a compaction) when CLAUDE_CODE_GATEWAY_HINT_HEADERS=1. Some
+  # repeat the whole conversation, and they mustn't take its session.
+  ONE_SHOT = %w[auxiliary compaction].freeze
+
+  def messages(body, requested, kind = nil)
     list = Convert.fold_system(Array(body["messages"]))
     raise ProxyError.new(400, "invalid_request_error", "messages: the last message must be from the user") unless list.last.is_a?(Hash) && list.last["role"] == "user"
 
     config = config(body)
-    session, resumed = start(config, list, requested)
+    one_shot = ONE_SHOT.include?(kind)
+    session, resumed = start(config, list, requested, one_shot: one_shot)
     started = Time.now
     track(busy: 1)
     # One turn, moved to another account when its own can't answer.
@@ -1449,7 +2189,7 @@ module ClaudeProxy
     finish = lambda do |message, state, failed|
       track(busy: -1, failed: failed, resumed: resumed)
       Accounts.served(session.account)
-      if state == :tools || state == :idle
+      if state == :tools || (state == :idle && !one_shot)
         Sessions.park(session, Sessions.key(config, list + [ { "role" => "assistant", "content" => message["content"] } ]))
       else
         Sessions.drop(session)
@@ -1458,7 +2198,7 @@ module ClaudeProxy
     end
 
     if body["stream"]
-      [ 200, { "content-type" => "text/event-stream", "cache-control" => "no-cache" }, Stream.new(run, finish) ]
+      [ 200, { "content-type" => "text/event-stream", "cache-control" => "no-cache" }.merge(Accounts.headers(session.account)), Stream.new(run, finish) ]
     else
       begin
         message, state = run.call(nil)
@@ -1467,17 +2207,21 @@ module ClaudeProxy
         raise
       end
       finish.call(message, state, nil)
-      json(200, message.merge("proxy" => proxy_stats(session, resumed, started)))
+      json(200, message.merge("proxy" => proxy_stats(session, resumed, started))).tap { |r| r[1].merge!(Accounts.headers(session.account)) }
     end
   end
 
   # The session to answer with: the one this conversation is already in, or a
-  # new one.
-  def start(config, list, requested)
-    if list.size > 1 && (session = Sessions.claim(Sessions.key(config, list[0...-1])))
+  # new one. A one-shot request only takes back its own session, for the
+  # results of tools it called.
+  def start(config, list, requested, one_shot: false)
+    resuming = !one_shot || Convert.blocks(list.last["content"]).any? { |b| b["type"] == "tool_result" }
+    if list.size > 1 && resuming && (session = Sessions.claim(Sessions.key(config, list[0...-1])))
       last = list.last
       if !Accounts.keep?(session, requested)
         nil # the conversation moves to another account, below
+      elsif !session.retool(config[:tools])
+        nil # the process couldn't take the new tool list, so one starts below
       elsif session.pending.any?
         results = Convert.blocks(last["content"]).select { |b| b["type"] == "tool_result" }.to_h { |b| [ b["tool_use_id"], b ] }
         missing = session.pending - results.keys
@@ -1486,7 +2230,7 @@ module ClaudeProxy
           raise ProxyError.new(400, "invalid_request_error", "messages: no tool_result for #{missing.join(", ")}")
         end
         extra = Convert.user_content(last)
-        results[session.pending.last] = results[session.pending.last].merge("content" => Convert.blocks(results[session.pending.last]["content"]) + extra) if extra.any?
+        session.add(extra) if extra.any?
         session.resolve(results.transform_values { |b| Convert.mcp_result(b) })
         return [ session, true ]
       elsif Convert.blocks(last["content"]).none? { |b| b["type"] == "tool_result" }
@@ -1501,6 +2245,7 @@ module ClaudeProxy
 
   def open_session(config, account, content)
     session = Session.new(config, account)
+    session.login = Accounts.identity(account)
     Sessions.add(session)
     session.say(content)
     session
@@ -1511,7 +2256,15 @@ module ClaudeProxy
 
     tools = []
     server = []
-    Array(body["tools"]).each do |t|
+    # Claude Code adds tools mid-conversation (an MCP server that finished
+    # connecting) as tool_addition blocks in system messages.
+    added = Array(body["messages"]).select { |m| m.is_a?(Hash) && m["role"] == "system" }
+                                   .flat_map { |m| Convert.blocks(m["content"]) }
+                                   .filter_map { |b| b.dig("tool", "definition") if b["type"] == "tool_addition" }
+    loaded = Convert.loaded_tools(Array(body["messages"]))
+    (Array(body["tools"]) + added).uniq { |t| t["name"] }.each do |t|
+      next if t["defer_loading"] && !loaded.include?(t["name"])
+
       kind = t["type"].to_s.sub(/_\d+\z/, "")
       if SERVER_TOOLS[kind] then server << SERVER_TOOLS[kind]
       elsif t["type"].nil? || t["type"] == "custom" then tools << t.slice("name", "description", "input_schema")
@@ -1525,7 +2278,8 @@ module ClaudeProxy
     system += "\n\nCall at most one tool per reply." if choice["disable_parallel_tool_use"]
     {
       model: body["model"], system: system, tools: tools, server_tools: server.uniq, max_tokens: body["max_tokens"],
-      thinking: body["thinking"], effort: body.dig("output_config", "effort"), schema: body.dig("output_config", "format", "schema")
+      thinking: body["thinking"], effort: body.dig("output_config", "effort"), schema: body.dig("output_config", "format", "schema"),
+      cwd: Convert.workdir(body)
     }
   end
 
@@ -1643,23 +2397,51 @@ module ClaudeProxy
   def mcp(req, id)
     session = Sessions.find(id)
     return [ 404, {}, [] ] unless session
-    return [ 405, { "allow" => "POST" }, [] ] unless req.post?
+    # The stream Claude Code keeps open for the server's notifications.
+    if req.get? && req.get_header("HTTP_ACCEPT").to_s.include?("text/event-stream") && (queue = session.listen)
+      return [ 200, { "content-type" => "text/event-stream", "cache-control" => "no-cache" }, Notices.new(session, queue) ]
+    end
+    return [ 405, { "allow" => "GET, POST" }, [] ] unless req.post?
 
     msg = JSON.parse(req.body.read)
     return [ 202, {}, [] ] unless msg["id"]
 
     result = case msg["method"]
     when "initialize"
-      { protocolVersion: msg.dig("params", "protocolVersion"), capabilities: { tools: {} }, serverInfo: { name: "claude-proxy", version: "1" } }
+      { protocolVersion: msg.dig("params", "protocolVersion"), capabilities: { tools: { listChanged: true } }, serverInfo: { name: "claude-proxy", version: "1" } }
     when "ping" then {}
     when "tools/list"
-      { tools: session.config[:tools].map { |t| { name: t["name"], description: t["description"].to_s, inputSchema: t["input_schema"] || { type: "object" } } } }
+      { tools: session.list_tools.map { |t| { name: t["name"], description: t["description"].to_s, inputSchema: t["input_schema"] || { type: "object" } } } }
     when "tools/call"
       tool_use_id = msg.dig("params", "_meta", "claudecode/toolUseId")
       session.await(tool_use_id) || { content: [ { type: "text", text: "The caller sent no result for this tool call." } ], isError: true }
     end
     body = result ? { jsonrpc: "2.0", id: msg["id"], result: result } : { jsonrpc: "2.0", id: msg["id"], error: { code: -32601, message: "Method not found" } }
     json(200, body)
+  end
+
+  # Server-sent MCP notifications for one session, with a comment now and
+  # then so a stream whose reader is gone ends.
+  class Notices
+    CHANGED = "event: message\ndata: #{JSON.generate(jsonrpc: "2.0", method: "notifications/tools/list_changed")}\n\n".freeze
+
+    def initialize(session, queue)
+      @session = session
+      @queue = queue
+    end
+
+    def each
+      yield ": open\n\n"
+      loop do
+        case @queue.pop(timeout: 20)
+        when nil then yield ": ping\n\n"
+        when :changed then yield CHANGED
+        else break
+        end
+      end
+    ensure
+      @session.unlisten(@queue)
+    end
   end
 
   class Stream
@@ -1698,7 +2480,7 @@ module ClaudeProxy
 
   def health
     stats = @lock.synchronize { @stats.dup }
-    stats.merge(Sessions.count).merge(Accounts.health).merge(ok: true, version: VERSION, started_at: STARTED_AT.iso8601, session_ttl: SESSION_TTL, ignored_params: IGNORED)
+    stats.merge(Sessions.count).merge(Accounts.health).merge(ok: true, version: VERSION, started_at: STARTED_AT.iso8601, session_ttl: SESSION_TTL, ignored_params: IGNORED, https_proxy_port: TUNNEL_PORT)
   end
 
   def json(status, body)
@@ -1716,6 +2498,7 @@ at_exit { closing&.join; Logins.stop_all; Sessions.close_all }
 Thread.new { loop { sleep 30; Sessions.sweep } }
 puts "Claude proxy on http://#{HOST}:#{PORT}"
 puts Accounts.summary
+Tunnel.start
 Rackup::Handler.get("puma").run(ClaudeProxy, Host: HOST, Port: PORT, Threads: "0:#{THREADS}", Silent: true, http_content_length_limit: MAX_BODY,
                                 force_shutdown_after: 5) do |launcher|
   # Puma waits for every request to finish before it exits, and a tool call

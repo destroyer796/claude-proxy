@@ -31,7 +31,7 @@ type Health = {
 type Login = { id: string; name: string; status: string; message?: string; browser_url?: string; url?: string }
 
 const COMMANDS = ["accounts", "use", "strategy", "help"]
-const ACCOUNT_COMMANDS = ["list", "check", "add", "rename", "mv", "remove", "rm", "enable", "disable", "cap", "order"]
+const ACCOUNT_COMMANDS = ["list", "check", "add", "rename", "mv", "token", "remove", "rm", "enable", "disable", "cap", "order"]
 const WINDOW_NAMES: Record<string, string> = { five_hour: "5h", seven_day: "week" }
 const STRATEGIES: Record<string, string> = {
   "most-room": "the account with the most room left",
@@ -212,6 +212,7 @@ export default Plugin.define({
       try {
         if (command === "accounts" && sub === "add" && rest.includes("--token")) return await addToken(named[0], named[1])
         if (command === "accounts" && sub === "add" && !rest.includes("--claude-code")) return await login(named[0])
+        if (command === "accounts" && sub === "token" && named[0]) return await retoken(named[0], named[1])
         if (command === "accounts" && (sub === "remove" || sub === "rm") && named[0] && !rest.some((a) => a === "--yes" || a === "-y"))
           return await remove(named[0])
         const output = await run(args)
@@ -310,6 +311,7 @@ export default Plugin.define({
         a.enabled && h.account_mode !== name && { title: "Use only this account", value: "use", description: "every conversation moves to it on its next message" },
         h.account_mode === name && { title: "Stop using only this account", value: "auto", description: "back to auto" },
         { title: "Rename…", value: "rename", description: "it keeps its usage and conversations" },
+        a.type === "token" && { title: "Replace its token…", value: "token", description: "keeps its name, place, cap and usage" },
         { title: a.cap ? `Change its cap (${a.cap}%)…` : "Set a cap…", value: "cap", description: "no new conversations once a window passes it" },
         a.enabled
           ? { title: "Disable", value: "disable", description: "keep it, but send it nothing new" }
@@ -324,6 +326,7 @@ export default Plugin.define({
       if (choice === "use" || choice === "auto") return toast(await run(["use", choice === "use" ? name : "auto"]), "success")
       if (choice === "enable" || choice === "disable") return toast(await run(["accounts", choice, name]), "success")
       if (choice === "remove") return remove(name)
+      if (choice === "token") return retoken(name)
       if (choice === "up" || choice === "down") {
         const names = h.accounts.map((o) => o.name)
         const to = choice === "up" ? at - 1 : at + 1
@@ -404,6 +407,17 @@ export default Plugin.define({
       if (how === "login") return login(given)
       if (how === "token") return addToken(given)
       toast(await run(["accounts", "add", ...(given ? [given] : []), "--claude-code"]), "success")
+    }
+
+    // A new token for a token account; it goes to the proxy as input.
+    async function retoken(name: string, token?: string) {
+      token ??= await context.ui.dialog.prompt({
+        title: `New token for account ${name}`,
+        description: "Paste what `claude setup-token` printed. It shows as you paste it. The account keeps its name, place, cap and usage.",
+        placeholder: "sk-ant-oat01-…",
+      })
+      if (!token?.trim()) return
+      toast(await run(["accounts", "token", name], token.trim() + "\n"), "success")
     }
 
     async function addToken(name?: string, token?: string) {

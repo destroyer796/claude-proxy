@@ -54,6 +54,8 @@ curl http://127.0.0.1:8789/v1/messages -H 'content-type: application/json' \
   -d '{"model": "claude-haiku-5-5", "max_tokens": 100, "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
+To use it from Claude Code, see [Claude Code](#claude-code).
+
 `GET /health` shows the proxy's state. `POST /accounts/command` with `{"args": ["accounts", "cap", "1", "80"]}` runs any of the commands below and returns their output, and `POST /accounts/login` starts a browser login; the OpenCode plugin uses both.
 
 ## Accounts
@@ -67,10 +69,13 @@ claude-proxy accounts add ci --token   # paste a token from `claude setup-token`
 claude-proxy accounts                  # list them, with usage when the proxy is running
 claude-proxy accounts check            # check every account's usage first
 claude-proxy accounts rename 2 ci      # give one another name
+claude-proxy accounts token ci         # paste a new token for a token account
 claude-proxy accounts remove work
 ```
 
 An account added without a name gets the next free number. A renamed account keeps its usage, its place in the order, its cap, and the conversations already on it, and if it was pinned with `use`, the pin follows it. Only commands and the `x-claude-account` header need the new name.
+
+`accounts token NAME` swaps a token account's token, for example when the old one was revoked or expired, and keeps everything else: its name, place, cap, pin, call count and last usage. The proxy forgets the old token's errors, checks the account's usage again before it next chooses an account, and starts conversations that were on the old token again on the new one, with their history as text.
 
 Each browser login gets its own Claude Code config folder under `~/.config/claude-proxy/accounts/`. Removing an account logs that folder out and deletes it. A token from `claude setup-token` stays valid until you revoke it in your Claude account settings.
 
@@ -119,7 +124,41 @@ Environment variables, or `KEY=value` lines in `~/.config/claude-proxy/.env`:
 | `CLAUDE_PROXY_MAX_SESSIONS` | `16` | Claude Code processes kept at once. |
 | `CLAUDE_PROXY_USAGE_MAX_AGE` | `300` | Seconds an account's usage counts as current. Before choosing an account, older numbers are checked again with a one-word Haiku call. `0` turns this off. |
 | `CLAUDE_PROXY_THREADS` | `64` | Web server threads. |
+| `CLAUDE_PROXY_TUNNEL_PORT` | the port + 1 (`8790`) | Port of the HTTPS proxy that `claude-proxy claude` uses. |
 | `CLAUDE_PROXY_HOME` | `~/.config/claude-proxy` | Where accounts and settings live. |
+
+## Claude Code
+
+Claude Code can use the proxy too, so its conversations go to whichever account has room:
+
+```sh
+claude-proxy claude                    # Claude Code on the proxy; other arguments go to claude
+claude-proxy claude --account work     # pin this session to one account
+```
+
+This runs `claude` with the proxy as its HTTPS proxy (`HTTPS_PROXY`, on port 8790 unless you set `CLAUDE_PROXY_TUNNEL_PORT`). Claude Code still talks to api.anthropic.com as far as it can tell, so it keeps its own login, which loads your claude.ai connectors, and Remote Control works. The proxy answers for api.anthropic.com with a certificate from its own CA, which the command has Claude Code trust (`NODE_EXTRA_CA_CERTS`, added to yours if you set one). That CA is made the first time, in `~/.config/claude-proxy/ca.pem`, and can only sign for api.anthropic.com. Its key, `ca.key`, never leaves that folder. Nothing else on your machine trusts the CA.
+
+Of Claude Code's requests, the proxy takes only the Messages API calls. It picks the account, puts that account's login on the request, and sends it on to the API unchanged, then passes the reply back as it arrives. Everything else (Remote Control, your organization's settings, usage, connectors) goes on to Anthropic exactly as Claude Code sent it, on Claude Code's own login, and other hosts are only tunnelled. So Claude Code works as it does on its own:
+
+- Remote Control (`claude-proxy claude --rc`, `/remote-control`, or `claude-proxy claude remote-control`) connects as usual, and the sessions you drive from your phone or claude.ai use the accounts like any other. Remote Control always registers with Claude Code's own login, so sessions show up in that account's Claude app and claude.ai, whichever account answers and even with `--account`. With `remoteControlAtStartup` on in your Claude Code settings (`/config`), every `claude-proxy claude` session connects by itself.
+- Auto mode gets the server-side safety review (`/status` shows **Auto mode server: Enabled**).
+- Your organization's policy and server-managed settings are fetched and apply, as without the proxy.
+- Prompt caching, tool search, subagents, `/compact` and Esc all work, at Claude Code's usual speed.
+- The usage Claude Code shows is the usage of the account that answered.
+
+A conversation (Claude Code's session) stays on its account, like other conversations, so its prompt cache stays warm. A request turned away because the account is full or logged out moves to another account before any reply is sent.
+
+Only Claude Code may use `/claude-code` and the HTTPS proxy's Messages API. Other clients get a `403` and should use `/v1/messages`. Accounts added with `--token` work everywhere. A browser login, or Claude Code's own login, is read from that login's `.credentials.json`. Claude Code keeps that file on Linux and Windows, but on macOS it stores logins in the Keychain, so use `--token` accounts there.
+
+Commands Claude runs inherit `HTTPS_PROXY`, so their connections go through the proxy too. Connections to other hosts pass through untouched, but a program that calls api.anthropic.com itself and doesn't read `NODE_EXTRA_CA_CERTS` (curl, Python) will reject the proxy's certificate. Unset `HTTPS_PROXY` for such a command, or give it the CA.
+
+The HTTPS proxy takes the proxy's password as the proxy password (`http://auto:PASSWORD@127.0.0.1:8790`), and the account as the user name (`auto` lets the strategy choose). `claude-proxy claude` fills both in. When the proxy is on another machine, set `CLAUDE_PROXY_URL` to it. The command fetches the proxy's CA certificate from its `/ca.pem`.
+
+Instead of `claude-proxy claude`, you can point `ANTHROPIC_BASE_URL` at the proxy's `/claude-code` path, with the password, if there is one, in `ANTHROPIC_CUSTOM_HEADERS` as `x-api-key: …`. Don't set `ANTHROPIC_AUTH_TOKEN`: it would replace Claude Code's own login. The calls are handled the same way, but Claude Code then knows it isn't talking to api.anthropic.com, so it turns Remote Control off. It also doesn't fetch your organization's policy or server-managed settings (`/status` says `not fetched`). Admins can block that kind of gateway with [`allowedProviders`](https://code.claude.com/docs/en/settings-reference#allowedproviders).
+
+Claude Code also sends a one-token "quota" request without its usual identification, and the API turns that away with a `429` whatever the proxy does. The proxy passes it back without counting it against the account.
+
+To use Claude Code through a Claude Code process like other callers instead, point `ANTHROPIC_BASE_URL` at the proxy's root and set `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`, so side requests (titles, suggestions, `/compact`) don't take over the conversation's process. Auto mode then falls back to Claude Code's own safety check, which Claude Code says stops working on February 16, 2027.
 
 ## OpenCode status line
 
@@ -134,7 +173,7 @@ Numbers turn yellow at 70% and red at 90%. The account shown is the pinned one i
 `/proxy` (also in the command palette) opens a menu with every account's usage:
 
 - Pick an account to pin it, or `auto` to go back to the strategy.
-- `ctrl+e` on an account renames it, sets its cap, disables or enables it, moves it up or down, or removes it.
+- `ctrl+e` on an account renames it, replaces its token (token accounts), sets its cap, disables or enables it, moves it up or down, or removes it.
 - **Add an account…** logs one in in the browser (the login runs on the proxy; when the proxy is on the same machine your browser opens on its own, and otherwise you open the link and paste back the code the page shows), takes a token from `claude setup-token`, or adds Claude Code's own login back.
 - **Strategy…** switches between most-room and in-order, and `ctrl+r` or **Check usage now** checks every account's usage right away.
 
@@ -150,12 +189,37 @@ To turn it on, add the folder to `~/.config/opencode/cli.json`:
 
 Write out your home folder, and use the path of your clone if you didn't use the install script. If the proxy isn't on the default address, or has a password, use the object form: `{ "package": "…/opencode", "options": { "url": "http://127.0.0.1:8789", "password": "…", "interval": 5 } }`. `interval` is how often the line refreshes, in seconds.
 
+## /proxy in Claude Code
+
+`claude-code/` is the same `/proxy` for Claude Code, as a plugin. `/proxy` on its own opens a pane with every account's usage:
+
+- Press an account (or its number) to pin it, or `auto` (`a`) to go back to the strategy.
+- **Manage** on an account pins or unpins it, renames it, replaces its token (token accounts), sets its cap, disables or enables it, moves it up or down, or removes it (after asking).
+- **Add an account** (`n`) logs one in in the browser (it opens on its own when the proxy is on this machine; otherwise open the link and paste back the code the page shows), takes a token from `claude setup-token`, or adds Claude Code's own login back.
+- **Check usage now** (`c`) checks every account right away, and **Strategy** switches between most-room and in-order. `Esc` closes the pane.
+
+Every command also works typed out: `/proxy accounts cap 1 80`, `/proxy use auto`, `/proxy rename 2 work`, `/proxy help`. The output is shown to you, and none of it goes to the model.
+
+It finds the proxy the session runs on (`claude-proxy claude` sets it), or else `CLAUDE_PROXY_URL`, or else `http://127.0.0.1:8789`, with the password from the session's headers, `CLAUDE_PROXY_PASSWORD`, or `~/.config/claude-proxy/.env`.
+
+To install it from the clone, so `git pull` updates it:
+
+```sh
+claude plugin marketplace add ~/.local/share/claude-proxy
+claude plugin install proxy-accounts@claude-proxy
+```
+
+Or from GitHub, at a Claude Code prompt: `/plugin install proxy-accounts --marketplace destroyer796/claude-proxy`.
+
 ## What's different from the real API
 
 - `temperature`, `top_p`, `top_k` and `stop_sequences` are ignored.
 - `tool_choice` is asked for in the system prompt, not enforced.
 - Models that think on their own still do with thinking off. The thinking blocks are hidden but count toward `max_tokens`.
-- Claude Code adds its own environment note, and your account's organization instructions, to every conversation.
+- Claude Code adds its own environment note, and your account's organization instructions, to every conversation. It runs in the working directory your system prompt or first message names (`Working directory: /path`, as OpenCode and Claude Code write it), so that note matches yours.
+- Tools with `defer_loading` stay hidden until a `tool_reference` in a tool result loads them, as in the API.
+- Text sent alongside tool results reaches Claude as a message of its own in the same turn, not as part of a tool's output.
+- Responses carry the `anthropic-ratelimit-unified-*` headers of the account that answered, as Claude Code last reported them.
 - Usage is billed to your Claude plan's limits, not per token.
 
 ## claude-chat
@@ -171,7 +235,7 @@ Claude reads, searches and edits files and runs commands, and asks before it cha
 
 ## A note on terms
 
-claude-proxy only runs the official Claude Code CLI on logins you own. Your use is still covered by [Anthropic's terms](https://www.anthropic.com/legal) for your plan, including its usage limits, so check that what you do with it fits them.
+claude-proxy only runs the official Claude Code CLI on logins you own, or, at `/claude-code` and its HTTPS proxy, passes on requests the official Claude Code CLI makes, with one of those logins. Your use is still covered by [Anthropic's terms](https://www.anthropic.com/legal) for your plan, including its usage limits, so check that what you do with it fits them.
 
 ## License
 

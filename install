@@ -79,6 +79,7 @@ cat <<'TEXT'
 Done. Next:
   claude-proxy                 start the proxy on http://127.0.0.1:8789
   claude-proxy accounts add    log in another Claude account (optional)
+  claude-proxy claude          Claude Code itself, on the proxy
   claude-proxy help            every command
   claude-chat                  a coding agent in your terminal that uses the proxy
 TEXT

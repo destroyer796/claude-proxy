@@ -1,0 +1,7 @@
+{
+  "name": "proxy-accounts",
+  "version": "0.1.0",
+  "description": "/proxy: see and switch claude-proxy's accounts, and run any claude-proxy command, without asking the model",
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}
