@@ -319,11 +319,12 @@ module Accounts
   end
 
   # The account a new conversation starts on. feature (see feature) steers it
-  # away from accounts that turned that model or feature away.
-  def pick(requested, feature: nil)
+  # away from accounts that turned that model or feature away. wait: false
+  # (see freshen) chooses on what's known now.
+  def pick(requested, feature: nil, wait: true)
     return requested if requested
 
-    freshen
+    freshen(wait: wait)
     @lock.synchronize do
       refresh
       next @mode unless @mode == "auto"
@@ -333,10 +334,10 @@ module Accounts
   end
 
   # Whether a conversation already on this account should stay there.
-  def keep?(session, requested, feature: nil)
+  def keep?(session, requested, feature: nil, wait: true)
     @lock.synchronize { refresh } # a rename changes session.account
     name = session.account
-    freshen(only: name) unless requested
+    freshen(only: name, wait: wait) unless requested
     @lock.synchronize do
       refresh
       # Its account has another login now (a new token): start it again there.
@@ -397,8 +398,11 @@ module Accounts
   # whose usage this proxy last heard more than USAGE_MAX_AGE seconds ago, so
   # a big prompt doesn't go to an account that filled up elsewhere since.
   # With only: the conversation's own account, checked only when it has a cap
-  # (without one it stays put whatever its usage).
-  def freshen(except: nil, only: nil)
+  # (without one it stays put whatever its usage). wait: false starts the
+  # checks without waiting for them (each runs `claude -p`, a second or more):
+  # Claude Code's calls (Upstream) bring the usage back in their reply's
+  # headers and move on a 429 before any reply is sent, so they don't wait.
+  def freshen(except: nil, only: nil, wait: true)
     probes = @lock.synchronize do
       refresh
       next [] unless @mode == "auto" && USAGE_MAX_AGE.positive?
@@ -412,13 +416,15 @@ module Accounts
       names = names.map { |a| a["name"] }.reject { |n| limited?(n, now) || !stale?(n, now) }
       names.map { |n| @probing[n] ||= Thread.new { probe(n) } }
     end
-    probes.each { |t| t.join(PROBE_TIMEOUT + 5) }
+    probes.each { |t| t.join(PROBE_TIMEOUT + 5) } if wait
   end
 
   # The account's API credential: its token, or the access token of its
   # Claude Code login, which a quick check (Claude Code refreshes the login as
-  # it answers) renews when it's about to expire.
+  # it answers) renews when it's about to expire. A login with more than
+  # MIN_LEFT seconds left is used as it is while the check renews it.
   REFRESH_BEFORE = 300
+  MIN_LEFT = 60
 
   def token(name)
     account = @lock.synchronize { refresh; find(name)&.dup } or raise ProxyError.new(503, "api_error", "account #{name} was removed")
@@ -428,9 +434,13 @@ module Accounts
     dir = account["type"] == "login" ? account["dir"] : ENV["CLAUDE_CONFIG_DIR"] || "~/.claude"
     file = File.join(File.expand_path(dir), ".credentials.json")
     login = read_login(file)
-    if login.nil? || login["expiresAt"].to_i / 1000 - Time.now.to_i < REFRESH_BEFORE
-      @lock.synchronize { @probing[name] ||= Thread.new { probe(name) } }.join(PROBE_TIMEOUT + 5)
-      login = read_login(file)
+    left = login && login["expiresAt"].to_i / 1000 - Time.now.to_i
+    if left.nil? || left < REFRESH_BEFORE
+      renewing = @lock.synchronize { @probing[name] ||= Thread.new { probe(name) } }
+      if left.nil? || left < MIN_LEFT
+        renewing.join(PROBE_TIMEOUT + 5)
+        login = read_login(file)
+      end
     end
     login&.dig("accessToken") or raise AccountUnavailable.new(401, "authentication_error", "account #{name} has no Claude Code login in #{file.sub(Dir.home, "~")}")
   end
@@ -1823,7 +1833,8 @@ module Upstream
 
     held = sid.empty? ? nil : @lock.synchronize { sessions[sid] }
     current = held && Accounts.named(held[:login])
-    name = current && Accounts.keep?(Held.new(current, held[:login]), nil, feature: feature) ? current : Accounts.pick(nil, feature: feature)
+    kept = current && Accounts.keep?(Held.new(current, held[:login]), nil, feature: feature, wait: false)
+    name = kept ? current : Accounts.pick(nil, feature: feature, wait: false)
     remember(sid, name)
     name
   end
@@ -1882,17 +1893,32 @@ module Upstream
     token = Accounts.token(name)
     queue = Queue.new
     thread = Thread.new do
-      Net::HTTP.start(API.host, API.port, use_ssl: true, open_timeout: 15, read_timeout: TURN_TIMEOUT, write_timeout: 120) do |http|
+      http, reused = Pool.take
+      answered = false
+      begin
         post = Net::HTTP::Post.new(target, headers.merge("authorization" => "Bearer #{token}", "accept-encoding" => "identity"))
         post.body = body
         http.request(post) do |res|
+          answered = true
           queue << res
           res.read_body { |chunk| queue << chunk }
         end
+      rescue *Pool::GONE
+        # A kept-alive connection the API closed as the call went out: it
+        # never saw the call, so send it again on a new one.
+        raise if answered || !reused
+
+        Pool.drop(http)
+        http, reused = Pool.connect, false
+        retry
       end
+      Pool.give(http)
+      http = nil
       queue << :done
     rescue StandardError => e
       queue << e
+    ensure
+      Pool.drop(http) # cut short (an error, or the caller went away)
     end
     first = queue.pop(timeout: TURN_TIMEOUT)
     raise ProxyError.new(504, "api_error", "the API took longer than #{TURN_TIMEOUT}s") if first.nil?
@@ -1901,19 +1927,75 @@ module Upstream
     [ first.code.to_i, first.each_header.reject { |k, _| RESPONSE_DROP.include?(k) }.to_h, Reply.new(queue, thread) ]
   end
 
+  # Connections to the API kept open between calls, so a call doesn't wait
+  # for a new TCP and TLS handshake (about 70 ms). The last one used goes out
+  # first. Net::HTTP opens a new one itself when the API has closed it or it
+  # sat idle for IDLE seconds (the API keeps idle ones open for longer), so a
+  # prompt typed a few minutes after the last reply still finds one open.
+  module Pool
+    module_function
+
+    KEEP = 8
+    IDLE = 300
+    GONE = [ EOFError, IOError, Errno::ECONNRESET, Errno::EPIPE, Errno::ECONNABORTED, OpenSSL::SSL::SSLError ].freeze
+    @idle = []
+    @lock = Mutex.new
+
+    # A connection, and whether it carried a call before.
+    def take
+      http = @lock.synchronize do
+        while (h = @idle.pop)
+          break h if h.started? # not one a caller that went away closed
+        end
+      end
+      http ? [ http, true ] : [ connect, false ]
+    end
+
+    def connect
+      Net::HTTP.start(API.host, API.port, use_ssl: true, open_timeout: 15, read_timeout: TURN_TIMEOUT, write_timeout: 120,
+                                          keep_alive_timeout: IDLE)
+    end
+
+    def give(http)
+      kept = @lock.synchronize { @idle.size < KEEP && @idle.push(http) }
+      drop(http) unless kept
+    end
+
+    def drop(http)
+      http&.finish
+    rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+      nil
+    end
+
+    # Opens one ahead of a call, when none is open.
+    def warm
+      return unless @lock.synchronize { @idle.empty? }
+
+      Thread.new do
+        give(connect)
+      rescue StandardError
+        nil
+      end
+    end
+  end
+
   # The API's reply body, passed on as it arrives. A reply cut short ends
   # early, which Claude Code treats as a dropped connection and retries.
   class Reply
     def initialize(queue, thread)
       @queue = queue
       @thread = thread
+      @done = false
     end
 
     def each
       return to_enum(:each) unless block_given?
 
       while (item = @queue.pop(timeout: TURN_TIMEOUT))
-        break if item == :done
+        if item == :done
+          @done = true
+          break
+        end
         if item.is_a?(Exception)
           $stdout.puts "a Claude Code reply was cut short: #{item.message[0, 200]}"
           break
@@ -1922,8 +2004,9 @@ module Upstream
       end
     end
 
+    # A reply read to its end leaves its connection to the next call.
     def close
-      @thread.kill if @thread.alive?
+      @thread.kill if !@done && @thread.alive?
     end
   end
 end
@@ -1967,6 +2050,9 @@ module Tunnel
   end
 
   def serve(client)
+    # Each streamed event goes out as it's written, not held back until
+    # Claude Code acknowledges the last one (up to 40 ms on Linux).
+    client.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
     line, headers = head(client)
     return unless line
     method, target, = line.split(" ", 3)
@@ -2004,6 +2090,7 @@ module Tunnel
     ssl.sync_close = true
     ssl.sync = true
     ssl.accept
+    Upstream::Pool.warm
     loop do
       break unless ssl.pending.positive? || client.wait_readable(IDLE)
 
