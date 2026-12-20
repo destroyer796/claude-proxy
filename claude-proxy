@@ -1045,8 +1045,9 @@ module CLI
       fail!("There's no account #{account}. `claude-proxy accounts` lists them.")
     end
     user = account || "auto"
-    secret = PASSWORD.empty? ? "" : ":#{escape(PASSWORD)}"
-    proxy = "http://#{user}#{secret}@#{URI(url).host}:#{port}"
+    # The password is written out even when there's none (auto:@): with only
+    # a user name, git and other programs Claude runs stop to ask for one.
+    proxy = "http://#{escape(user)}:#{escape(PASSWORD)}@#{URI(url).host}:#{port}"
     headers = ENV["ANTHROPIC_CUSTOM_HEADERS"].to_s.lines.map(&:strip).reject { |h| h.empty? || h =~ /\A(x-api-key|x-claude-account)\s*:/i }
     no_proxy = (ENV["NO_PROXY"] || ENV["no_proxy"]).to_s.split(",").map(&:strip).reject { |h| h.empty? || bypasses?(h) }.join(",")
     env = { "HTTPS_PROXY" => proxy, "https_proxy" => proxy, "NO_PROXY" => no_proxy, "no_proxy" => no_proxy,
