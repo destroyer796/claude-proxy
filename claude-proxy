@@ -14,8 +14,9 @@
 #   caller wrote) the earlier turns are written out as text.
 # - stream: true streams the API's own events. thinking, output_config.effort,
 #   output_config.format (JSON schema), max_tokens, images and documents,
-#   tool_choice and the web_search/web_fetch server tools are honoured;
-#   temperature, top_p, top_k and stop_sequences are ignored. tool_choice is
+#   tool_choice, stop_sequences and the web_search/web_fetch server tools are
+#   honoured; temperature, top_p and top_k are ignored. A stop sequence cuts
+#   the text where it appears and ends that turn's process. tool_choice is
 #   asked for in the system prompt, not enforced. Models that think on their
 #   own still do with thinking off (the blocks are hidden but count toward
 #   max_tokens), and Claude Code adds its environment note and the account's
@@ -77,7 +78,7 @@ THREADS = Integer(ENV.fetch("CLAUDE_PROXY_THREADS", 64))
 SESSION_TTL = Integer(ENV.fetch("CLAUDE_PROXY_SESSION_TTL", 900))
 MAX_SESSIONS = Integer(ENV.fetch("CLAUDE_PROXY_MAX_SESSIONS", 16))
 USAGE_MAX_AGE = Integer(ENV.fetch("CLAUDE_PROXY_USAGE_MAX_AGE", 300))
-TURN_TIMEOUT = 600
+TURN_TIMEOUT = Integer(ENV.fetch("CLAUDE_PROXY_TURN_TIMEOUT", 600))
 MAX_BODY = 32 * 1024 * 1024
 PASSWORD = ENV["CLAUDE_PROXY_PASSWORD"].to_s
 TUNNEL_PORT = Integer(ENV.fetch("CLAUDE_PROXY_TUNNEL_PORT", PORT + 1))
@@ -85,7 +86,9 @@ TOOL_PREFIX = "mcp__tools__"
 CLAUDE_CODE_PATH = "/claude-code"
 SERVER_TOOLS = { "web_search" => "WebSearch", "web_fetch" => "WebFetch" }.freeze
 LOGIN_FAILED = %r{invalid api key|please run /login|not logged in|oauth token (has )?(expired|revoked|invalid)|invalid bearer token|authentication_error}i
-IGNORED = %w[temperature top_p top_k stop_sequences].freeze
+IGNORED = %w[temperature top_p top_k].freeze
+# GET /v1/models lists these; any model Claude Code takes still works.
+MODELS = ENV.fetch("CLAUDE_PROXY_MODELS", "claude-fable-5-2,claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5").split(",").map(&:strip).reject(&:empty?).freeze
 CLAUDE_ENV = { "ANTHROPIC_API_KEY" => nil, "ANTHROPIC_BASE_URL" => nil, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" => "1" }.freeze
 
 class ProxyError < StandardError
@@ -1412,7 +1415,7 @@ module Sessions
 
   # Without the tools: a session takes a changed tool list (Session#retool).
   def key(config, messages)
-    Digest::SHA256.hexdigest(JSON.generate([ config.except(:tools), normalize(messages) ]))
+    Digest::SHA256.hexdigest(JSON.generate([ config.except(:tools, :stop), normalize(messages) ]))
   end
 
   # What a conversation says, without what callers echo back differently
@@ -2070,6 +2073,63 @@ class Accumulator
   end
 end
 
+# Token counts for POST /v1/messages/count_tokens. The proxy sends the API
+# only Claude Code's own requests, so it can't ask for an exact count and
+# estimates one instead: about 3.5 characters a token for text and JSON, an
+# image as about 1,600 tokens (one near the API's 1.15 megapixel size), a PDF
+# page as about 2,000, and a few hundred for the API's tool-use prompt.
+# Thinking blocks count for nothing: the API drops them from earlier turns.
+module Estimate
+  module_function
+
+  CHARS_PER_TOKEN = 3.5
+  IMAGE = 1600
+  PDF_PAGE = 2000
+  TOOL_USE = 350
+  PER_MESSAGE = 4
+
+  def request(body)
+    tools = Array(body["tools"])
+    system = content(body["system"])
+    system + (tools.any? ? TOOL_USE + text(JSON.generate(tools)) : 0) +
+      Array(body["messages"]).sum { |m| m.is_a?(Hash) ? PER_MESSAGE + content(m["content"]) : 0 }
+  end
+
+  def text(value)
+    (value.to_s.size / CHARS_PER_TOKEN).ceil
+  end
+
+  def content(value)
+    value.is_a?(String) ? text(value) : Array(value).sum { |b| block(b) }
+  end
+
+  def block(b)
+    return text(b) if b.is_a?(String)
+    return 0 unless b.is_a?(Hash)
+
+    case b["type"]
+    when "text" then text(b["text"])
+    when "image" then IMAGE
+    when "document" then document(b["source"].to_h)
+    when "tool_result" then PER_MESSAGE + content(b["content"])
+    when "tool_use", "server_tool_use" then text(b["name"]) + text(JSON.generate(b["input"] || {}))
+    when "thinking", "redacted_thinking" then 0
+    else text(JSON.generate(b.except("cache_control")))
+    end
+  end
+
+  def document(source)
+    case source["type"]
+    when "text" then text(source["data"])
+    when "content" then content(source["content"])
+    when "base64"
+      data = source["data"].to_s.unpack1("m")
+      source["media_type"] == "application/pdf" ? [ data.scan(%r{/Type\s*/Page(?![A-Za-z])}n).size, 1 ].max * PDF_PAGE : text(data)
+    else PDF_PAGE # by URL or file ID: one page's worth
+    end
+  end
+end
+
 module ClaudeProxy
   module_function
 
@@ -2094,7 +2154,13 @@ module ClaudeProxy
     return accounts(req) if req.path == "/accounts"
     return command(req) if req.path == "/accounts/command" && req.post?
     return login(req, Regexp.last_match(1)) if req.path =~ %r{\A/accounts/login(?:/([\w-]+))?\z}
-    return error(404, "not_found_error", "Only POST /v1/messages is served") unless req.post? && req.path == "/v1/messages"
+    if req.get? && (m = req.path.match(%r{\A/v1/models(?:/([^/]+))?\z}))
+      return models(m[1])
+    end
+    return count_tokens(JSON.parse(req.body.read)) if req.post? && req.path == "/v1/messages/count_tokens"
+    unless req.post? && req.path == "/v1/messages"
+      return error(404, "not_found_error", "This proxy serves POST /v1/messages, POST /v1/messages/count_tokens and GET /v1/models")
+    end
 
     messages(JSON.parse(req.body.read), Accounts.check(req.get_header("HTTP_X_CLAUDE_ACCOUNT")), req.get_header("HTTP_X_CLAUDE_CODE_REQUEST_CLASS"))
   rescue JSON::ParserError => e
@@ -2177,14 +2243,14 @@ module ClaudeProxy
     track(busy: 1)
     # One turn, moved to another account when its own can't answer.
     run = lambda do |emit|
-      turn(session, emit)
+      turn(session, emit, config[:stop])
     rescue AccountUnavailable => e
       other = Accounts.fallback(session.account, requested) or raise
       $stdout.puts "moving a call from account #{session.account} to #{other}: #{e.message[0, 120]}"
       Sessions.drop(session)
       session = open_session(config, other, Convert.first_turn(list))
       resumed = false
-      turn(session, emit)
+      turn(session, emit, config[:stop])
     end
     finish = lambda do |message, state, failed|
       track(busy: -1, failed: failed, resumed: resumed)
@@ -2276,10 +2342,16 @@ module ClaudeProxy
     system = Array(body["system"]).map { |b| b.is_a?(Hash) ? b["text"] : b }.join("\n\n")
     system += "\n\nYou must call #{choice["type"] == "tool" ? "the #{choice["name"]} tool" : "at least one tool"} in your reply." if %w[any tool].include?(choice["type"])
     system += "\n\nCall at most one tool per reply." if choice["disable_parallel_tool_use"]
+    stop = body["stop_sequences"]
+    unless stop.nil? || (stop.is_a?(Array) && stop.all?(String))
+      raise ProxyError.new(400, "invalid_request_error", "stop_sequences: Input should be a valid list of strings")
+    end
+    raise ProxyError.new(400, "invalid_request_error", "stop_sequences: each stop sequence must contain non-whitespace") if Array(stop).any? { |s| s.strip.empty? }
+
     {
       model: body["model"], system: system, tools: tools, server_tools: server.uniq, max_tokens: body["max_tokens"],
       thinking: body["thinking"], effort: body.dig("output_config", "effort"), schema: body.dig("output_config", "format", "schema"),
-      cwd: Convert.workdir(body)
+      cwd: Convert.workdir(body), stop: Array(stop).uniq
     }
   end
 
@@ -2288,13 +2360,22 @@ module ClaudeProxy
   # it (a web search, or the structured answer), with the tool names the
   # caller gave and without what the caller didn't ask for (thinking blocks
   # unless thinking is on, and text when a JSON schema is asked for).
-  def turn(session, emit)
+  #
+  # With stop sequences, the end of each text block is held back until it
+  # can't be the start of one. When one appears, the text ends before it and
+  # the turn ends with stop_reason "stop_sequence", as in the API. Claude
+  # Code's process has gone on writing by then, so its history no longer
+  # matches the caller's and the turn returns :dead, which closes it.
+  def turn(session, emit, stops = [])
     acc = Accumulator.new
     out = lambda do |type, data|
       acc.call(type, data)
       emit&.call(type, data.merge("type" => type))
     end
     config = session.config
+    stops = config[:schema] ? [] : Array(stops)
+    hold = stops.map(&:size).max.to_i - 1
+    held = {} # caller's block index => text not passed on yet
     opened = finished = false
     map = {}
     index = 0
@@ -2348,6 +2429,7 @@ module ClaudeProxy
           if kind == :show
             block = block.merge("name" => block["name"].delete_prefix(TOOL_PREFIX)) if block["type"] == "tool_use"
             shown_tools ||= block["type"] == "tool_use"
+            held[index] = +"" if block["type"] == "text" && stops.any?
             map[e["index"]] = index
             out.("content_block_start", e.slice("content_block").merge("index" => index, "content_block" => block))
             index += 1
@@ -2360,7 +2442,23 @@ module ClaudeProxy
           if target == :structured
             json << e.dig("delta", "partial_json").to_s if e["type"] == "content_block_delta"
             structured = (JSON.parse(json) rescue nil) if e["type"] == "content_block_stop"
+          elsif target.is_a?(Integer) && held.key?(target) && e.dig("delta", "type") == "text_delta"
+            text = held[target] + e.dig("delta", "text").to_s
+            at, sequence = stops.filter_map { |s| (i = text.index(s)) && [ i, s ] }.min_by(&:first)
+            if sequence
+              out.("content_block_delta", { "index" => target, "delta" => { "type" => "text_delta", "text" => text[0, at] } }) if at.positive?
+              out.("content_block_stop", { "index" => target })
+              tokens = [ acc.message.dig("usage", "output_tokens").to_i, Estimate.text(JSON.generate(acc.message["content"])) ].max
+              out.("message_delta", { "delta" => { "stop_reason" => "stop_sequence", "stop_sequence" => sequence }, "usage" => { "output_tokens" => tokens } })
+              out.("message_stop", {})
+              return [ acc.message, :dead ]
+            end
+            keep = [ text.size - hold, 0 ].max
+            held[target] = text[keep..]
+            out.("content_block_delta", { "index" => target, "delta" => { "type" => "text_delta", "text" => text[0, keep] } }) if keep.positive?
           elsif target.is_a?(Integer)
+            rest = e["type"] == "content_block_stop" && held.delete(target)
+            out.("content_block_delta", { "index" => target, "delta" => { "type" => "text_delta", "text" => rest } }) if rest && !rest.empty?
             out.(e["type"], e.except("type").merge("index" => target))
           end
         when "message_delta"
@@ -2481,6 +2579,27 @@ module ClaudeProxy
   def health
     stats = @lock.synchronize { @stats.dup }
     stats.merge(Sessions.count).merge(Accounts.health).merge(ok: true, version: VERSION, started_at: STARTED_AT.iso8601, session_ttl: SESSION_TTL, ignored_params: IGNORED, https_proxy_port: TUNNEL_PORT)
+  end
+
+  # GET /v1/models and /v1/models/ID, in the API's shape, from MODELS. The
+  # proxy doesn't know when a model came out, so created_at is a placeholder.
+  def models(id)
+    entries = MODELS.map do |m|
+      words, numbers = m.delete_prefix("claude-").sub(/-\d{8}\z/, "").split("-").partition { |w| w.match?(/\A\D/) }
+      { type: "model", id: m, display_name: [ "Claude", *words.map(&:capitalize), numbers.join(".") ].reject(&:empty?).join(" "), created_at: "1970-01-01T00:00:00Z" }
+    end
+    return json(200, { data: entries, has_more: false, first_id: entries.first&.dig(:id), last_id: entries.last&.dig(:id) }) unless id
+
+    entry = entries.find { |m| m[:id] == id } or return error(404, "not_found_error", "model: #{id}")
+    json(200, entry)
+  end
+
+  # POST /v1/messages/count_tokens, estimated (see Estimate).
+  def count_tokens(body)
+    raise ProxyError.new(400, "invalid_request_error", "model: Field required") if body["model"].to_s.empty?
+    raise ProxyError.new(400, "invalid_request_error", "messages: Field required") unless body["messages"].is_a?(Array) && body["messages"].any?
+
+    json(200, { input_tokens: Estimate.request(body) }).tap { |r| r[1]["x-claude-proxy-estimate"] = "true" }
   end
 
   def json(status, body)

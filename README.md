@@ -5,7 +5,8 @@ A local [Messages API](https://docs.claude.com/en/api/messages) that runs on you
 It also comes with **claude-chat**, a small coding agent for the terminal that talks to the proxy.
 
 - Tools work as real tool calls: Claude asks for one, your code runs it, and you send back the `tool_result` as usual.
-- Streaming, extended thinking, `output_config.effort`, JSON schema output, images and documents, `tool_choice`, and the `web_search` / `web_fetch` server tools.
+- Streaming, extended thinking, `output_config.effort`, JSON schema output, images and documents, `tool_choice`, `stop_sequences`, and the `web_search` / `web_fetch` server tools.
+- `GET /v1/models` and `POST /v1/messages/count_tokens` (an estimate) too, for clients that check them first.
 - A follow-up request goes to the same Claude Code process, so multi-turn conversations keep their native history.
 - More than one Claude account if you want: new conversations go to the account with the most room left, or use them in order. You can also cap how much of an account the proxy may use.
 
@@ -123,6 +124,8 @@ Environment variables, or `KEY=value` lines in `~/.config/claude-proxy/.env`:
 | `CLAUDE_PROXY_SESSION_TTL` | `900` | Seconds an idle conversation keeps its Claude Code process. |
 | `CLAUDE_PROXY_MAX_SESSIONS` | `16` | Claude Code processes kept at once. |
 | `CLAUDE_PROXY_USAGE_MAX_AGE` | `300` | Seconds an account's usage counts as current. Before choosing an account, older numbers are checked again with a one-word Haiku call. `0` turns this off. |
+| `CLAUDE_PROXY_TURN_TIMEOUT` | `600` | Seconds to wait for Claude Code (or, for `claude-proxy claude`, the API) to send anything before giving up with a `504`. Raise it for long thinking. |
+| `CLAUDE_PROXY_MODELS` | the current models | Comma-separated model IDs that `GET /v1/models` lists. Any model Claude Code takes works whether it's listed or not. |
 | `CLAUDE_PROXY_THREADS` | `64` | Web server threads. |
 | `CLAUDE_PROXY_TUNNEL_PORT` | the port + 1 (`8790`) | Port of the HTTPS proxy that `claude-proxy claude` uses. |
 | `CLAUDE_PROXY_HOME` | `~/.config/claude-proxy` | Where accounts and settings live. |
@@ -213,7 +216,10 @@ Or from GitHub, at a Claude Code prompt: `/plugin install proxy-accounts --marke
 
 ## What's different from the real API
 
-- `temperature`, `top_p`, `top_k` and `stop_sequences` are ignored.
+- `temperature`, `top_p` and `top_k` are ignored.
+- `stop_sequences` are applied by the proxy: the text ends before the first one, with `stop_reason: "stop_sequence"`. Claude has written on by then, so the conversation's Claude Code process is closed and the next request starts a new one, with the history as text. When streaming, the last few characters of each text block arrive a little late, until they can't be the start of a stop sequence.
+- `count_tokens` is an estimate (about 3.5 characters a token, ~1,600 per image, ~2,000 per PDF page), because the proxy sends the API nothing but Claude Code's own requests. The response has an `x-claude-proxy-estimate: true` header.
+- `GET /v1/models` lists `CLAUDE_PROXY_MODELS`, with a placeholder `created_at`.
 - `tool_choice` is asked for in the system prompt, not enforced.
 - Models that think on their own still do with thinking off. The thinking blocks are hidden but count toward `max_tokens`.
 - Claude Code adds its own environment note, and your account's organization instructions, to every conversation. It runs in the working directory your system prompt or first message names (`Working directory: /path`, as OpenCode and Claude Code write it), so that note matches yours.
