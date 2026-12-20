@@ -251,6 +251,14 @@ module Accounts
 
   LIMITED_FOR = 300
   LOGIN_FAILED_FOR = 3600
+  REFUSED_FOR = 6 * 3600
+  # A 400, 403 or 404 that turns away what a request asks for (a model, long
+  # context, fast mode) rather than the account: its plan doesn't have it.
+  # Claude Code offers what its own login's plan has, whichever account
+  # answers, so such a request tries another account, and the account isn't
+  # benched for it.
+  REFUSAL = /not (yet )?(available|enabled|supported|allowed|permitted|included)|(isn't|aren't) (available|enabled|supported|included)|not have access|n't have access|no access to|requires? (a |an )?(\w+ )?(plan|subscription|seat|extra usage)|upgrade|not found/i
+  FEATURE = /\bmodels?\b|claude-|context|fast|speed|beta|extra usage|overage/i
   RELOAD_EVERY = 1
   PROBE_TIMEOUT = 30
   @lock = Mutex.new
@@ -310,8 +318,9 @@ module Accounts
     requested
   end
 
-  # The account a new conversation starts on.
-  def pick(requested)
+  # The account a new conversation starts on. feature (see feature) steers it
+  # away from accounts that turned that model or feature away.
+  def pick(requested, feature: nil)
     return requested if requested
 
     freshen
@@ -319,12 +328,12 @@ module Accounts
       refresh
       next @mode unless @mode == "auto"
 
-      @last = choose(Time.now) or raise unusable
+      @last = choose(Time.now, feature: feature) or raise unusable
     end
   end
 
   # Whether a conversation already on this account should stay there.
-  def keep?(session, requested)
+  def keep?(session, requested, feature: nil)
     @lock.synchronize { refresh } # a rename changes session.account
     name = session.account
     freshen(only: name) unless requested
@@ -335,13 +344,21 @@ module Accounts
       next false if account && session.login && Config.identity(account) != session.login
 
       want = requested || (@mode == "auto" ? nil : @mode)
-      want ? want == name : usable?(name, Time.now)
+      next want == name if want
+
+      now = Time.now
+      next false unless usable?(name, now)
+      next true unless refused?(name, feature, now)
+
+      # It turned this model or feature away before: move if another hasn't.
+      other = choose(now, except: [ name ], feature: feature)
+      other.nil? || refused?(other, feature, now)
     end
   end
 
   # Another account for a call whose own account couldn't answer, when no
-  # account is pinned.
-  def fallback(name, requested)
+  # account is pinned. except: the accounts this call already tried.
+  def fallback(name, requested, except: [], feature: nil)
     return nil if requested
 
     freshen(except: name)
@@ -349,8 +366,31 @@ module Accounts
       refresh
       next nil unless @mode == "auto"
 
-      choose(Time.now, except: name)
+      choose(Time.now, except: except | [ name ], feature: feature)
     end
+  end
+
+  # What a request needs of an account's plan: the model, and fast mode or
+  # long context when it asks for them.
+  def feature(model, betas = nil, speed = nil)
+    extras = betas.to_s.split(",").map(&:strip).grep(/context-1m|fast/i)
+    extras << "speed:#{speed}" if speed && speed != "standard"
+    [ model.to_s, *extras.sort ].reject(&:empty?).join(" ")
+  end
+
+  def refusal?(status, message)
+    text = message.to_s
+    return false unless [ 400, 403, 404 ].include?(status) && !text.match?(LOGIN_FAILED) && text.match?(FEATURE)
+
+    # The API answers a model an account can't use with a 404 "model: <id>".
+    status == 404 || text.match?(REFUSAL)
+  end
+
+  # The account turned this model or feature away: send what needs it to the
+  # other accounts for a while, and keep using this one for everything else.
+  def refused(name, feature, message)
+    @lock.synchronize { state(name)[:refused][feature.to_s] = { until: Time.now + REFUSED_FOR, message: message.to_s[0, 200] } }
+    $stdout.puts "account #{name} turned away #{feature.to_s.empty? ? "a request" : feature}: #{message.to_s[0, 200]}"
   end
 
   # Before a choice between accounts, asks Claude Code again about each one
@@ -533,7 +573,8 @@ module Accounts
           s = state(n)
           { name: n, login: Config.label(a), type: a["type"], enabled: Config.enabled?(a), cap: a["cap"], usage: usage(n, now).round(3),
             windows: s[:windows], seen_at: s[:seen_at]&.utc&.iso8601, limited_until: (s[:limited_until].utc.iso8601 if limited?(n, now)),
-            error: s[:error], served: s[:served] }.compact
+            error: s[:error], served: s[:served],
+            turned_away: s[:refused].select { |_, r| r[:until] > now }.map { |f, r| { request: f, message: r[:message], until: r[:until].utc.iso8601 } }.then { |l| l unless l.empty? } }.compact
         end
       }
     end
@@ -590,12 +631,20 @@ module Accounts
   def retokened(before, after)
     return nil unless before && before["type"] == "token" && after["type"] == "token"
 
-    @state[before["name"]]&.merge(error: nil, limited_until: nil, seen_at: nil, probed_at: nil)
+    @state[before["name"]]&.merge(error: nil, limited_until: nil, seen_at: nil, probed_at: nil, refused: {})
   end
 
   # Which login an account is now (Config.identity); nil once it's gone.
   def identity(name)
     @lock.synchronize { find(name)&.then { |a| Config.identity(a) } }
+  end
+
+  # The other way: the account that is this login now, whatever it's called.
+  def named(login)
+    @lock.synchronize do
+      refresh
+      @accounts.find { |a| Config.identity(a) == login }&.dig("name")
+    end
   end
 
   def summary_unlocked
@@ -611,16 +660,21 @@ module Accounts
   end
 
   def blank
-    { served: 0, windows: {}, seen_at: nil, probed_at: nil, limited_until: nil, error: nil }
+    { served: 0, windows: {}, seen_at: nil, probed_at: nil, limited_until: nil, error: nil, refused: {} }
   end
 
   # The best usable account by the strategy. The limits this proxy saw are
   # only a guess, so when every account under its cap looks limited it tries
   # them anyway; caps and disabled accounts are never overridden.
-  def choose(now, except: nil)
-    pool = @accounts.select { |a| Config.enabled?(a) && a["name"] != except && under_cap?(a, now) }.map { |a| a["name"] }
+  # Accounts that turned the request's model or feature away come last, and
+  # are tried only when every other one has too.
+  def choose(now, except: [], feature: nil)
+    except = Array(except)
+    pool = @accounts.select { |a| Config.enabled?(a) && !except.include?(a["name"]) && under_cap?(a, now) }.map { |a| a["name"] }
     open = pool.reject { |n| limited?(n, now) }
     open = pool if open.empty?
+    fit = open.reject { |n| refused?(n, feature, now) }
+    open = fit unless fit.empty?
     return open.first if @strategy == "in-order"
 
     open.min_by { |n| [ usage(n, now), n == @last ? 0 : 1, @accounts.index { |a| a["name"] == n } ] }
@@ -658,6 +712,13 @@ module Accounts
   def limited?(name, now)
     until_at = state(name)[:limited_until]
     until_at && until_at > now
+  end
+
+  def refused?(name, feature, now)
+    return false if feature.to_s.empty?
+
+    refusal = state(name)[:refused][feature.to_s]
+    refusal && refusal[:until] > now
   end
 
   # Until the full window resets, or a few minutes when Claude Code didn't say.
@@ -1677,8 +1738,9 @@ end
 # prompt caching, tool search and the plan's rate limit headers all come from
 # the API itself. Only Claude Code may use it; other clients get /v1/messages.
 # A conversation (Claude Code's session ID) stays on its account as other
-# conversations do, and a request an account turns away (rate limited or
-# logged out) before any reply moves to another one.
+# conversations do, also across a restart (SAVED keeps which account each one
+# is on), and a request an account turns away (rate limited, logged out, or a
+# model or feature its plan doesn't have) before any reply moves to another.
 module Upstream
   module_function
 
@@ -1689,8 +1751,12 @@ module Upstream
   DROP = %w[host version connection keep-alive te upgrade transfer-encoding content-length accept-encoding authorization x-api-key x-claude-account].freeze
   RESPONSE_DROP = %w[connection keep-alive transfer-encoding content-length content-encoding].freeze
   STICKY_FOR = 6 * 3600
+  SAVED = File.join(CONFIG_DIR, "claude-code-sessions.json")
+  # A conversation that only got older is written out at most this often.
+  SAVE_EVERY = 60
   Held = Struct.new(:account, :login)
-  @sessions = {}
+  @sessions = nil
+  @saved_at = nil
   @lock = Mutex.new
 
   def call(req)
@@ -1706,8 +1772,11 @@ module Upstream
     headers = forwarded(req.env)
     requested = Accounts.check(req.get_header("HTTP_X_CLAUDE_ACCOUNT"))
     sid = req.get_header("HTTP_X_CLAUDE_CODE_SESSION_ID").to_s
-    model = (JSON.parse(body)["model"] rescue nil)
-    name = account_for(sid, requested)
+    parsed = (JSON.parse(body) rescue {})
+    parsed = {} unless parsed.is_a?(Hash)
+    model = parsed["model"]
+    feature = Accounts.feature(model, headers["anthropic-beta"], parsed["speed"])
+    name = account_for(sid, requested, feature)
     tried = []
     started = Time.now
     loop do
@@ -1720,12 +1789,19 @@ module Upstream
       # A 429 that isn't the plan's limit (such as for Claude Code's usage
       # probe, which the API declines on a login) says nothing of the account.
       full = status == 429 && reply_headers["#{Accounts::RATE_LIMIT}status"] == "rejected"
-      if [ 401, 403 ].include?(status) || full
+      if [ 400, 401, 403, 404 ].include?(status) || full
         text = reply.each.to_a.join
-        Accounts.unavailable(name, status, (JSON.parse(text).dig("error", "message") rescue text))
-        tried << name
-        other = Accounts.fallback(name, requested)
-        if other && !tried.include?(other)
+        message = (JSON.parse(text).dig("error", "message") rescue text)
+        moving = if Accounts.refusal?(status, message)
+          Accounts.refused(name, feature, message)
+          true
+        elsif [ 401, 403 ].include?(status) || full
+          Accounts.unavailable(name, status, message)
+          true
+        end
+        tried << name if moving
+        other = moving && Accounts.fallback(name, requested, except: tried, feature: feature)
+        if other
           $stdout.puts "moving a Claude Code request from account #{name} to #{other}"
           remember(sid, name = other)
           next
@@ -1739,12 +1815,15 @@ module Upstream
   end
 
   # The account for a request: the one its conversation is on, while that one
-  # is still usable, or the strategy's choice.
-  def account_for(sid, requested)
+  # is still usable (and hasn't turned this model or feature away), or the
+  # strategy's choice. A conversation follows its account's login, so it keeps
+  # its account through a rename.
+  def account_for(sid, requested, feature = nil)
     return requested if requested
 
-    held = @lock.synchronize { sweep; @sessions[sid] }
-    name = held && Accounts.keep?(Held.new(held[:name], held[:login]), nil) ? held[:name] : Accounts.pick(nil)
+    held = sid.empty? ? nil : @lock.synchronize { sessions[sid] }
+    current = held && Accounts.named(held[:login])
+    name = current && Accounts.keep?(Held.new(current, held[:login]), nil, feature: feature) ? current : Accounts.pick(nil, feature: feature)
     remember(sid, name)
     name
   end
@@ -1753,12 +1832,39 @@ module Upstream
   def remember(sid, name)
     return if sid.empty?
 
-    login = Accounts.identity(name)
-    @lock.synchronize { @sessions[sid] = { name: name, login: login, at: Time.now } }
+    login = Accounts.identity(name) or return
+    @lock.synchronize do
+      was = sessions[sid]
+      sessions[sid] = { login: login, at: Time.now }
+      save if was.nil? || was[:login] != login || @saved_at.nil? || Time.now - @saved_at > SAVE_EVERY
+    end
   end
 
-  def sweep
+  # The conversations and their accounts, read from SAVED the first time.
+  # Called with the lock held.
+  def sessions
+    @sessions ||= begin
+      data = File.file?(SAVED) ? JSON.parse(File.read(SAVED)) : {}
+      data.is_a?(Hash) ? data.filter_map { |sid, s| [ sid, { login: s["login"], at: Time.at(s["at"].to_i) } ] if s.is_a?(Hash) && s["login"] }.to_h : {}
+    rescue SystemCallError, JSON::ParserError => e
+      $stdout.puts "#{SAVED} not read: #{e.message[0, 200]}"
+      {}
+    end
     @sessions.delete_if { |_, s| Time.now - s[:at] > STICKY_FOR }
+    @sessions
+  end
+
+  # Writes the conversations out, readable by you alone. Called with the lock
+  # held.
+  def save
+    FileUtils.mkdir_p(CONFIG_DIR, mode: 0o700)
+    tmp = "#{SAVED}.#{Process.pid}.tmp"
+    File.open(tmp, "w", 0o600) { |f| f.write(JSON.generate(@sessions.transform_values { |s| { login: s[:login], at: s[:at].to_i } })) }
+    File.rename(tmp, SAVED)
+    @saved_at = Time.now
+  rescue SystemCallError => e
+    $stdout.puts "#{SAVED} not written: #{e.message[0, 200]}"
+    @saved_at = Time.now
   end
 
   def forwarded(env)
@@ -2246,7 +2352,7 @@ module ClaudeProxy
     run = lambda do |emit|
       turn(session, emit, config[:stop])
     rescue AccountUnavailable => e
-      other = Accounts.fallback(session.account, requested) or raise
+      other = Accounts.fallback(session.account, requested, feature: Accounts.feature(config[:model])) or raise
       $stdout.puts "moving a call from account #{session.account} to #{other}: #{e.message[0, 120]}"
       Sessions.drop(session)
       session = open_session(config, other, Convert.first_turn(list))
@@ -2285,7 +2391,7 @@ module ClaudeProxy
     resuming = !one_shot || Convert.blocks(list.last["content"]).any? { |b| b["type"] == "tool_result" }
     if list.size > 1 && resuming && (session = Sessions.claim(Sessions.key(config, list[0...-1])))
       last = list.last
-      if !Accounts.keep?(session, requested)
+      if !Accounts.keep?(session, requested, feature: Accounts.feature(config[:model]))
         nil # the conversation moves to another account, below
       elsif !session.retool(config[:tools])
         nil # the process couldn't take the new tool list, so one starts below
@@ -2307,7 +2413,7 @@ module ClaudeProxy
       Sessions.drop(session)
     end
 
-    [ open_session(config, Accounts.pick(requested), Convert.first_turn(list)), false ]
+    [ open_session(config, Accounts.pick(requested, feature: Accounts.feature(config[:model])), Convert.first_turn(list)), false ]
   end
 
   def open_session(config, account, content)
@@ -2404,7 +2510,10 @@ module ClaudeProxy
         text = event["result"].to_s.empty? ? "claude gave no answer" : event["result"].to_s[0, 500]
         status = 401 if status.zero? && text.match?(LOGIN_FAILED)
         type = { 400 => "invalid_request_error", 401 => "authentication_error", 403 => "permission_error", 404 => "not_found_error", 429 => "rate_limit_error", 529 => "overloaded_error" }.fetch(status, "api_error")
-        if [ 401, 403, 429 ].include?(status)
+        if Accounts.refusal?(status, text)
+          Accounts.refused(session.account, Accounts.feature(session.config[:model]), text)
+          raise AccountUnavailable.new(status, type, text) unless opened
+        elsif [ 401, 403, 429 ].include?(status)
           Accounts.unavailable(session.account, status, text)
           raise AccountUnavailable.new(status, type, text) unless opened
         end

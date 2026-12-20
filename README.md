@@ -106,11 +106,13 @@ Mode: auto. New conversations go by the strategy.
 
 These settings are saved in `~/.config/claude-proxy/config.json`, and a running proxy picks up changes within a second. A single request can name its account with an `x-claude-account: work` header.
 
-A conversation stays on the account it started on. It moves only when that account is rate limited, logged out, disabled, past its cap or removed, or when `use` pins a different account. A moved conversation continues with its history written out as text.
+A conversation stays on the account it started on. It moves only when that account is rate limited, logged out, disabled, past its cap or removed, when its plan doesn't have the model or feature the request asks for, or when `use` pins a different account. A moved conversation continues with its history written out as text.
 
 The proxy only learns an account's usage from Claude Code's replies, so it can't see what you use elsewhere (claude.ai, or Claude Code itself). To keep that from going stale, before it chooses an account for a new or moving conversation it first checks every account it hasn't heard from in the last 5 minutes. Each check is a one-word Haiku call (about a second, and a tiny fraction of a percent of usage). The checks run in parallel. A pinned account (`use` or `x-claude-account`) isn't checked, because there's no choice to make.
 
 An account that hits a rate limit or fails to log in sits out until its window resets, or for an hour. When every account under its cap is sitting out, the proxy tries them anyway. Caps and disabled accounts are never overridden: when no account is left, a request gets a `429 rate_limit_error`.
+
+An account whose plan turns a request away because of what it asks for (a model it can't use, long context or fast mode) doesn't sit out. The request goes to the next account, and for 6 hours requests that need the same thing go to the other accounts first, while everything else still uses that account. If every account turns it away, the request gets the API's error. With an account pinned, the error comes back as it is. `GET /health` lists what each account turned away (`turned_away`).
 
 ## Settings
 
@@ -147,9 +149,11 @@ Of Claude Code's requests, the proxy takes only the Messages API calls. It picks
 - Auto mode gets the server-side safety review (`/status` shows **Auto mode server: Enabled**).
 - Your organization's policy and server-managed settings are fetched and apply, as without the proxy.
 - Prompt caching, tool search, subagents, `/compact` and Esc all work, at Claude Code's usual speed.
-- The usage Claude Code shows is the usage of the account that answered.
+- Claude Code's rate limit warnings show the usage of the account that answered. `/usage` still shows your own login's usage, since it asks Anthropic about your account. `claude-proxy accounts` or `/proxy` shows every account's usage.
 
-A conversation (Claude Code's session) stays on its account, like other conversations, so its prompt cache stays warm. A request turned away because the account is full or logged out moves to another account before any reply is sent.
+A conversation (Claude Code's session) stays on its account, like other conversations, so its prompt cache stays warm. The proxy keeps which account each session is on in `~/.config/claude-proxy/claude-code-sessions.json` for 6 hours, so a session keeps its account when the proxy restarts, and when the account is renamed. A request turned away because the account is full or logged out moves to another account before any reply is sent.
+
+Claude Code offers the models and features of its own login's plan, such as Opus, 1M context and fast mode, whichever account answers. When the account a request goes to doesn't have one of them, the request moves to an account that does (see [Switching between accounts](#switching-between-accounts)). The session then stays on that account.
 
 Only Claude Code may use `/claude-code` and the HTTPS proxy's Messages API. Other clients get a `403` and should use `/v1/messages`. Accounts added with `--token` work everywhere. A browser login, or Claude Code's own login, is read from that login's `.credentials.json`. Claude Code keeps that file on Linux and Windows, but on macOS it stores logins in the Keychain, so use `--token` accounts there.
 
