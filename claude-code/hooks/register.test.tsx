@@ -98,7 +98,10 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await $.command.run(slash(''))
     const ui = await $.ui.mount({ ...PANE, surface })
 
-    expect((await ui.find({ type: 'Text', text: /5h 11%/ }))?.text).toMatch(/week 95% \(resets in 2d 2h\)/)
+    expect(await ui.find({ type: 'Text', text: /^11% used$/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /^95% used$/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /^resets in 2d 2h$/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /usage unknown until its first call/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /cap 80%/ })).toBeTruthy()
 
     await ui.press({ key: 'use:Liam' })
@@ -124,6 +127,21 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.unmount()
   })
 }
+
+test('the bars are as full as the limits, and fit the pane', async ($, on) => {
+  const proxy = fakeProxy(on)
+  await $.command.run(slash(''))
+  for (const [bodyColumns, columns] of [[100, 40], [57, 20], [30, 10]] as const) {
+    for (const placement of ['dock', 'inline'] as const) {
+      const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns, placement }, surface: 'terminal' })
+      const bars = (await ui.findAll({ type: 'Text', text: /^[█▏▎▍▌▋▊▉ ]+$/ })).map(b => b.text)
+      expect(bars.map(b => b.length)).toEqual([columns, columns])
+      expect(bars[1]!.split('█').length - 1).toBe(Math.floor(columns * 0.95))
+      await ui.unmount()
+    }
+  }
+  expect(proxy.ran).toEqual([])
+})
 
 test('/proxy remove asks first, in the pane', async ($, on) => {
   const proxy = fakeProxy(on)

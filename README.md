@@ -198,7 +198,7 @@ Write out your home folder, and use the path of your clone if you didn't use the
 
 ## /proxy in Claude Code
 
-`claude-code/` is the same `/proxy` for Claude Code, as a plugin. `/proxy` on its own opens a pane with every account's usage:
+`claude-code/` is the same `/proxy` for Claude Code, as a plugin. `/proxy` on its own opens a pane with every account's usage, a bar for each limit like the ones in `/usage` (yellow from 70%, red from 90%):
 
 - Press an account (or its number) to pin it, or `auto` (`a`) to go back to the strategy.
 - **Manage** on an account pins or unpins it, renames it, replaces its token (token accounts), sets its cap, disables or enables it, moves it up or down, or removes it (after asking).

@@ -158,6 +158,14 @@ function until(ms: number, now: number) {
 
 const tone = (used: number) => (used >= 0.9 ? 'error' : used >= 0.7 ? 'warning' : undefined)
 
+// A bar drawn in characters, to an eighth of a cell, as /usage draws its own.
+// Any use at all shows.
+const EIGHTHS = ['', '▏', '▎', '▍', '▌', '▋', '▊', '▉']
+function blocks(used: number, columns: number) {
+  const eighths = Math.max(used > 0 ? 1 : 0, Math.round(Math.min(1, used) * columns * 8))
+  return ('█'.repeat(Math.floor(eighths / 8)) + EIGHTHS[eighths % 8]!).padEnd(columns)
+}
+
 // ---------------------------------------------------------------------------
 
 let poller: { cancel: () => void } | undefined
@@ -188,10 +196,12 @@ function act($: $, work: () => Promise<string | undefined | void>, back = true) 
 async function open($: $, start: View = { kind: 'menu' }) {
   await update($, note, () => null)
   await go($, start)
-  await refresh($)
+  const h = await refresh($)
   poller?.cancel()
   poller = $.clock.every(5_000, () => void refresh($))
-  await $.ui.open({ id: PANE, title: 'Claude proxy', focus: true, closeOnEscape: true, rows: 18 })
+  // Three rows an account: its name, and a bar for each window.
+  const rows = Math.max(18, 5 + 3 * (h?.accounts.length ?? 0))
+  await $.ui.open({ id: PANE, title: 'Claude proxy', focus: true, closeOnEscape: true, rows })
 }
 
 async function close($: $) {
@@ -326,20 +336,58 @@ export const register: Register = on => {
       )
     }
 
-    const describe = (a: Account) => {
-      if (!a.enabled) return 'disabled'
-      const parts = windows(a, now).map(w => `${w.name} ${percent(w.used)} (resets in ${until(w.resets, now)})`)
-      if (parts.length === 0) return 'usage unknown until its first call'
-      if (a.limited_until) parts.unshift(`unavailable for ${until(Date.parse(a.limited_until), now)}`)
-      return parts.join(' · ')
+    // An account's limits as /usage shows them: a bar for each window, how full
+    // it is and when it resets. The bars of every account line up.
+    const labels = Math.max(0, ...st.accounts.flatMap(a => windows(a, now).map(w => w.name.length)))
+    const limits = (a: Account, indent = 0) => {
+      if (!a.enabled) return <Text color="inactive">disabled</Text>
+      const all = windows(a, now)
+      // What's left beside the label, "100% used" and "resets in 23h 59m".
+      const columns = Math.max(10, Math.min(40, e.props.bodyColumns - indent - labels - 29))
+      return (
+        <Box flexDirection="column">
+          {a.limited_until && <Text color="error">unavailable for {until(Date.parse(a.limited_until), now)}</Text>}
+          {all.length === 0 && !a.limited_until && <Text dimColor>usage unknown until its first call</Text>}
+          {all.map(w => (
+            <Box flexDirection="row" gap={1} alignItems="center">
+              <Box width={labels} flexShrink={0}>
+                <Text>{w.name}</Text>
+              </Box>
+              {e.surface === 'terminal' ? (
+                <Box width={columns} flexShrink={0}>
+                  <Text color={tone(w.used) ?? 'rate_limit_fill'} backgroundColor="rate_limit_empty">
+                    {blocks(w.used, columns)}
+                  </Text>
+                </Box>
+              ) : (
+                <Box width={columns} height={0.3} flexShrink={0} backgroundColor="promptBorder">
+                  <Box width={`${Math.round(Math.min(1, w.used) * 100)}%`} height={0.3} backgroundColor={tone(w.used) ?? 'permission'} />
+                </Box>
+              )}
+              <Box width={9} flexShrink={0} justifyContent="flex-end">
+                <Text color={tone(w.used)} tabular>
+                  {percent(w.used)} used
+                </Text>
+              </Box>
+              <Text dimColor wrap="truncate-end">
+                resets in {until(w.resets, now)}
+              </Text>
+            </Box>
+          ))}
+        </Box>
+      )
     }
     const find = (name: string) => st.accounts.find(a => a.name === name)
 
     if (v.kind === 'menu') {
       const pinned = st.account_mode !== 'auto'
+      // Above the prompt the pane is short: the accounts sit closer together,
+      // and scroll by themselves so the buttons under them stay in view.
+      const isInline = e.props.placement === 'inline'
+      const isNarrow = e.props.bodyColumns < 75
       return (
-        <Box flexDirection="column" gap={1}>
-          <Box flexDirection="column">
+        <Box flexDirection="column" gap={isInline ? 0 : 1}>
+          <Box flexDirection="column" overflowY={isInline ? 'scroll' : undefined}>
             <Text bold>Send new conversations to</Text>
             <Button
               key="use:auto"
@@ -354,11 +402,9 @@ export const register: Register = on => {
               {pinned ? '  ' : '● '}auto <Text dimColor>picks {STRATEGIES[st.strategy] ?? st.strategy}{pinned ? '' : ` · next: ${st.next_account ?? 'none'}`}</Text>
             </Button>
             {st.accounts.map((a, i) => {
-              const at = windows(a, now)
-              const fullest = Math.max(0, ...at.map(w => w.used))
               const tags = [a.name === st.last_account && 'in use', a.cap && `cap ${a.cap}%`, `${a.served} calls`].filter(Boolean).join(' · ')
               return (
-                <Box flexDirection="column">
+                <Box flexDirection="column" marginTop={isInline ? 0 : 1}>
                   <Box flexDirection="row" gap={2}>
                     <Button
                       key={`use:${a.name}`}
@@ -372,17 +418,18 @@ export const register: Register = on => {
                       }, a.enabled)}
                     >
                       {st.account_mode === a.name ? '● ' : '  '}
-                      {a.name} <Text dimColor>{a.login}</Text>
+                      {a.name}
+                      {!isNarrow && <Text dimColor> {a.login}</Text>}
                     </Button>
                     <Button key={`manage:${a.name}`} dimColor onPress={() => go($, { kind: 'manage', name: a.name })}>
                       Manage
                     </Button>
-                  </Box>
-                  <Box flexDirection="row" gap={1} paddingLeft={4}>
-                    <Text color={!a.enabled ? 'inactive' : a.limited_until ? 'error' : tone(fullest)} dimColor={a.enabled && !a.limited_until && !tone(fullest)}>
-                      {describe(a)}
+                    <Text dimColor wrap="truncate-end">
+                      {tags}
                     </Text>
-                    {tags && <Text dimColor>· {tags}</Text>}
+                  </Box>
+                  <Box flexDirection="column" paddingLeft={4}>
+                    {limits(a, 4)}
                   </Box>
                 </Box>
               )
@@ -421,7 +468,7 @@ export const register: Register = on => {
             />
           </Box>
           {noteLine}
-          <Text dimColor>
+          <Text dimColor wrap={isInline ? 'truncate-end' : 'wrap'}>
             1–{Math.min(9, st.accounts.length)} pin an account · a auto · n add · c check · Esc close · /proxy help for every command
           </Text>
         </Box>
@@ -444,7 +491,7 @@ export const register: Register = on => {
             <Text bold>
               Account {a.name} <Text dimColor>· {a.login}</Text>
             </Text>
-            <Text dimColor>{describe(a)}</Text>
+            {limits(a)}
             {a.error && <Text color="error">{a.error}</Text>}
           </Box>
           <Box flexDirection="column">
