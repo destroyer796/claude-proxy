@@ -1532,7 +1532,7 @@ module Sessions
 end
 
 # Browser logins for new accounts asked for over HTTP, such as from the
-# OpenCode plugin. Claude Code's `auth login` runs here with its browser
+# Claude Code plugin. Claude Code's `auth login` runs here with its browser
 # swapped for a script that keeps the link, so the caller can open it on its
 # own screen; the link's page answers to a port here, so that only works on
 # this machine. The other link it prints works anywhere: its page shows a
@@ -1665,9 +1665,9 @@ module Convert
     content.is_a?(String) ? [ { "type" => "text", "text" => content } ] : Array(content)
   end
 
-  # Claude Code takes no system messages between turns (opencode sends one
-  # after a tool result when its tool catalog changes), so each one joins the
-  # user turn before it, or the next one when it follows an assistant turn.
+  # Claude Code takes no system messages between turns, but some callers send
+  # them (after a tool result, say), so each one joins the user turn before
+  # it, or the next one when it follows an assistant turn.
   # The same messages always fold the same way, so session keys still match.
   def fold_system(messages)
     out = []
@@ -1754,8 +1754,8 @@ module Convert
   WORKDIR = %r{(?:^|[ \t(])(?:Primary )?[Ww]orking directory:[ \t]*`?(/[^\n`]*?)`?[ \t]*$}
 
   # The working directory the caller tells the model about, as Claude Code
-  # ("Primary working directory: …"), OpenCode and claude-chat ("Working
-  # directory: …") do, when it exists here.
+  # ("Primary working directory: …") and claude-chat ("Working directory: …")
+  # do, when it exists here.
   def workdir(body)
     opening = Array(body["messages"]).take_while { |m| !m.is_a?(Hash) || m["role"] != "assistant" }
     texts = Array(body["system"]).map { |b| b.is_a?(Hash) ? b["text"] : b } +

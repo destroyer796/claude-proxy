@@ -1,8 +1,0 @@
-{
-  "name": "opencode-claude-proxy",
-  "private": true,
-  "type": "module",
-  "exports": {
-    "./tui": "./tui.tsx"
-  }
-}

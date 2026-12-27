@@ -57,7 +57,7 @@ curl http://127.0.0.1:8789/v1/messages -H 'content-type: application/json' \
 
 To use it from Claude Code, see [Claude Code](#claude-code).
 
-`GET /health` shows the proxy's state. `POST /accounts/command` with `{"args": ["accounts", "cap", "1", "80"]}` runs any of the commands below and returns their output, and `POST /accounts/login` starts a browser login; the OpenCode plugin uses both.
+`GET /health` shows the proxy's state. `POST /accounts/command` with `{"args": ["accounts", "cap", "1", "80"]}` runs any of the commands below and returns their output, and `POST /accounts/login` starts a browser login; the [Claude Code plugin](#proxy-in-claude-code) uses both.
 
 ## Accounts
 
@@ -167,38 +167,9 @@ Claude Code also sends a one-token "quota" request without its usual identificat
 
 To use Claude Code through a Claude Code process like other callers instead, point `ANTHROPIC_BASE_URL` at the proxy's root and set `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`, so side requests (titles, suggestions, `/compact`) don't take over the conversation's process. Auto mode then falls back to Claude Code's own safety check, which Claude Code says stops working on February 16, 2027.
 
-## OpenCode status line
-
-`opencode/` is a plugin for [OpenCode](https://opencode.ai)'s terminal UI. It adds a line under the prompt with the account in use and how full its windows are, plus the other accounts:
-
-```
-claude 2 5h 9% week 17% · 1 5h 94%
-```
-
-Numbers turn yellow at 70% and red at 90%. The account shown is the pinned one if there is one, otherwise the one the latest call went to, which is where a running conversation stays.
-
-`/proxy` (also in the command palette) opens a menu with every account's usage:
-
-- Pick an account to pin it, or `auto` to go back to the strategy.
-- `ctrl+e` on an account renames it, replaces its token (token accounts), sets its cap, disables or enables it, moves it up or down, or removes it.
-- **Add an account…** logs one in in the browser (the login runs on the proxy; when the proxy is on the same machine your browser opens on its own, and otherwise you open the link and paste back the code the page shows), takes a token from `claude setup-token`, or adds Claude Code's own login back.
-- **Strategy…** switches between most-room and in-order, and `ctrl+r` or **Check usage now** checks every account's usage right away.
-
-Every command also works typed out, the same as in a terminal: `/proxy accounts cap 1 80`, `/proxy use auto`, `/proxy strategy in-order`, `/proxy help`. The `accounts` can be left out (`/proxy rename 2 work`). None of this sends anything to the model.
-
-To turn it on, add the folder to `~/.config/opencode/cli.json`:
-
-```json
-{
-  "plugins": ["/home/you/.local/share/claude-proxy/opencode"]
-}
-```
-
-Write out your home folder, and use the path of your clone if you didn't use the install script. If the proxy isn't on the default address, or has a password, use the object form: `{ "package": "…/opencode", "options": { "url": "http://127.0.0.1:8789", "password": "…", "interval": 5 } }`. `interval` is how often the line refreshes, in seconds.
-
 ## /proxy in Claude Code
 
-`claude-code/` is the same `/proxy` for Claude Code, as a plugin. `/proxy` on its own opens a pane with every account's usage, a bar for each limit like the ones in `/usage` (yellow from 70%, red from 90%):
+`claude-code/` is a plugin that adds `/proxy` to Claude Code. `/proxy` on its own opens a pane with every account's usage, a bar for each limit like the ones in `/usage` (yellow from 70%, red from 90%):
 
 - Press an account (or its number) to pin it, or `auto` (`a`) to go back to the strategy.
 - **Manage** on an account pins or unpins it, renames it, replaces its token (token accounts), sets its cap, disables or enables it, moves it up or down, or removes it (after asking).
@@ -226,7 +197,7 @@ Or from GitHub, at a Claude Code prompt: `/plugin install proxy-accounts --marke
 - `GET /v1/models` lists `CLAUDE_PROXY_MODELS`, with a placeholder `created_at`.
 - `tool_choice` is asked for in the system prompt, not enforced.
 - Models that think on their own still do with thinking off. The thinking blocks are hidden but count toward `max_tokens`.
-- Claude Code adds its own environment note, and your account's organization instructions, to every conversation. It runs in the working directory your system prompt or first message names (`Working directory: /path`, as OpenCode and Claude Code write it), so that note matches yours.
+- Claude Code adds its own environment note, and your account's organization instructions, to every conversation. It runs in the working directory your system prompt or first message names (`Working directory: /path`, as claude-chat and Claude Code write it), so that note matches yours.
 - Tools with `defer_loading` stay hidden until a `tool_reference` in a tool result loads them, as in the API.
 - Text sent alongside tool results reaches Claude as a message of its own in the same turn, not as part of a tool's output.
 - Responses carry the `anthropic-ratelimit-unified-*` headers of the account that answered, as Claude Code last reported them.

@@ -1,4 +1,4 @@
-// /proxy for Claude Code, as in the OpenCode plugin: on its own it opens a
+// /proxy for Claude Code: on its own it opens a
 // pane with every claude-proxy account and its usage, to pin one, go back to
 // auto, change the strategy, check usage, and add, rename, cap, disable,
 // reorder or remove accounts; typed out (`/proxy accounts cap 1 80`, or
