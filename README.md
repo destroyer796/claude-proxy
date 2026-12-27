@@ -130,6 +130,9 @@ Environment variables, or `KEY=value` lines in `~/.config/claude-proxy/.env`:
 | `CLAUDE_PROXY_MODELS` | the current models | Comma-separated model IDs that `GET /v1/models` lists. Any model Claude Code takes works whether it's listed or not. |
 | `CLAUDE_PROXY_THREADS` | `64` | Web server threads. |
 | `CLAUDE_PROXY_TUNNEL_PORT` | the port + 1 (`8790`) | Port of the HTTPS proxy that `claude-proxy claude` uses. |
+| `CLAUDE_PROXY_OUTBOUND_PROXY` | none | An HTTP proxy (`http://machine:8791`) that connections to Anthropic go through. See [Several devices](#several-devices). |
+| `CLAUDE_PROXY_URL` | this device's proxy | A proxy on another machine for `claude-proxy claude`, `accounts`, `use` and `strategy`, and claude-chat. |
+| `CLAUDE_PROXY_FALLBACK` | `on` | While the machine either of those names is down: `on` carries on without it, `off` stops with an error. |
 | `CLAUDE_PROXY_HOME` | `~/.config/claude-proxy` | Where accounts and settings live. |
 
 ## Claude Code
@@ -159,7 +162,7 @@ Only Claude Code may use `/claude-code` and the HTTPS proxy's Messages API. Othe
 
 Commands Claude runs inherit `HTTPS_PROXY`, so their connections go through the proxy too. Connections to other hosts pass through untouched, but a program that calls api.anthropic.com itself and doesn't read `NODE_EXTRA_CA_CERTS` (curl, Python) will reject the proxy's certificate. Unset `HTTPS_PROXY` for such a command, or give it the CA.
 
-The HTTPS proxy takes the proxy's password as the proxy password (`http://auto:PASSWORD@127.0.0.1:8790`), and the account as the user name (`auto` lets the strategy choose). `claude-proxy claude` fills both in. When the proxy is on another machine, set `CLAUDE_PROXY_URL` to it. The command fetches the proxy's CA certificate from its `/ca.pem`.
+The HTTPS proxy takes the proxy's password as the proxy password (`http://auto:PASSWORD@127.0.0.1:8790`), and the account as the user name (`auto` lets the strategy choose). `claude-proxy claude` fills both in. When the proxy is on another machine, set `CLAUDE_PROXY_URL` to it (see [Several devices](#several-devices)). The command fetches the proxy's CA certificate from its `/ca.pem`.
 
 Instead of `claude-proxy claude`, you can point `ANTHROPIC_BASE_URL` at the proxy's `/claude-code` path, with the password, if there is one, in `ANTHROPIC_CUSTOM_HEADERS` as `x-api-key: …`. Don't set `ANTHROPIC_AUTH_TOKEN`: it would replace Claude Code's own login. The calls are handled the same way, but Claude Code then knows it isn't talking to api.anthropic.com, so it turns Remote Control off. It also doesn't fetch your organization's policy or server-managed settings (`/status` says `not fetched`). Admins can block that kind of gateway with [`allowedProviders`](https://code.claude.com/docs/en/settings-reference#allowedproviders).
 
@@ -202,6 +205,49 @@ Or from GitHub, at a Claude Code prompt: `/plugin install proxy-accounts --marke
 - Text sent alongside tool results reaches Claude as a message of its own in the same turn, not as part of a tool's output.
 - Responses carry the `anthropic-ratelimit-unified-*` headers of the account that answered, as Claude Code last reported them.
 - Usage is billed to your Claude plan's limits, not per token.
+
+## Several devices
+
+If you use claude-proxy on more than one of your devices, a Linux machine that's usually on can give them all the same IP address. The devices reach it over [Tailscale](https://tailscale.com), and there are two ways to use it:
+
+| | Route | Shared proxy |
+| --- | --- | --- |
+| The proxy runs | on each device | on the machine |
+| Accounts, caps and pins | set on each device | set once |
+| Choosing an account | devices don't see each other's use until they next check it | one proxy sees every call |
+| The machine sees | encrypted traffic only | your prompts and replies, and it holds your accounts |
+| While the machine is down | open sessions carry on, from the device's own address | sessions stop; new ones start on the device's own proxy, if one is running |
+
+`server-setup` sets the machine up, and prints the lines to add to `~/.config/claude-proxy/.env` on each device. Run it there, from a clone or with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/destroyer796/claude-proxy/main/server-setup | bash -s route    # or: shared
+```
+
+It needs systemd and sudo, and installs Tailscale if it's missing. `server-setup remove` undoes it.
+
+### Route
+
+```sh
+CLAUDE_PROXY_OUTBOUND_PROXY=http://machine:8791
+```
+
+Restart the device's proxy after adding this. Every connection the proxy makes to Anthropic (`anthropic.com`, `claude.ai`, `claude.com`) then goes through the machine: calls, usage checks, account logins, and what `claude-proxy claude` sends. Other hosts, such as the ones `git` and `npm` use, are still reached directly. On the machine, tinyproxy listens on localhost, Tailscale passes your tailnet on to it, and it only connects to Anthropic. Any HTTP proxy that takes `CONNECT` works in its place, with `user:password@` in the address if it needs a login.
+
+When the machine can't be reached, the proxy connects directly and looks for it every 15 seconds. If it disappears while in use, the first call after that takes about 10 seconds longer. With `CLAUDE_PROXY_FALLBACK=off`, calls fail until it's back, so none leave from another address. `claude-proxy accounts` and `GET /health` say which is happening, and the proxy logs each change.
+
+### Shared proxy
+
+```sh
+CLAUDE_PROXY_URL=http://machine:8789
+CLAUDE_PROXY_PASSWORD=...
+```
+
+`claude-proxy claude` then uses the proxy on the machine, and so do `accounts`, `use` and `strategy`: `claude-proxy accounts add` gives you a link to open, and asks for the code its page shows. Claude Code itself still runs on your device, with its files, commands and history. Connections its commands make over HTTPS, such as `git` and `npm`, go through the machine too.
+
+If the machine doesn't answer, `claude-proxy claude` says so and uses the proxy on your device, which has its own accounts. That happens only when a session starts. If the machine goes down during one, leave it and run `claude-proxy claude --continue`. `claude-proxy --local ...` uses your device's proxy for one command. The password in `.env` applies to your device's proxy as well, once it restarts.
+
+Anyone who can reach the machine and has the password can use and change your accounts, so keep both to yourself.
 
 ## claude-chat
 

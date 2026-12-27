@@ -37,6 +37,9 @@
 #   `claude-proxy accounts`, `use` and `strategy` commands. A running proxy
 #   picks changes up within a second. A request can name an account with an
 #   x-claude-account header.
+# - With CLAUDE_PROXY_OUTBOUND_PROXY every connection to Anthropic leaves
+#   through that HTTP proxy (Outbound), so several devices share one address.
+#   With CLAUDE_PROXY_URL the commands use a proxy on another machine.
 
 # The gems. Whatever Ruby runs this (a version manager picks by folder, and
 # the command is a link elsewhere) installs what Gemfile.lock wants the first
@@ -73,6 +76,10 @@ require "shellwords"
 require "socket"
 require "time"
 require "tmpdir"
+
+# Whatever the locale: a service often starts without one, which would make
+# Ruby read Claude Code's and its own commands' output as ASCII.
+Encoding.default_external = Encoding::UTF_8
 
 # KEY=value lines from a .env file; variables already set win.
 def load_env(path)
@@ -112,6 +119,10 @@ IGNORED = %w[temperature top_p top_k].freeze
 MODELS = ENV.fetch("CLAUDE_PROXY_MODELS", "claude-fable-5-2,claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5").split(",").map(&:strip).reject(&:empty?).freeze
 CLAUDE_ENV = { "ANTHROPIC_API_KEY" => nil, "ANTHROPIC_BASE_URL" => nil, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" => "1" }.freeze
 
+# With the other machine down (the outbound proxy, or the shared proxy at
+# CLAUDE_PROXY_URL), whether to carry on without it.
+FALLBACK = !%w[off no false 0].include?(ENV["CLAUDE_PROXY_FALLBACK"].to_s.strip.downcase)
+
 class ProxyError < StandardError
   attr_reader :status, :type
 
@@ -125,6 +136,241 @@ end
 # The account couldn't answer (rate limited or logged out) before any of the
 # reply was sent, so the call can move to another account.
 class AccountUnavailable < ProxyError; end
+
+# Connections to Anthropic through the HTTP proxy CLAUDE_PROXY_OUTBOUND_PROXY
+# names, so they come from that machine's address. TLS still ends here and at
+# Anthropic, so it only sees host names. Other hosts are always reached
+# directly.
+#
+# When it can't be used, connections go direct until it's back (looked for
+# every RETRY_EVERY seconds), or fail with CLAUDE_PROXY_FALLBACK=off. The
+# Claude Code processes the proxy starts can't switch like that themselves, so
+# their HTTPS_PROXY is a relay on this machine that makes each connection here.
+module Outbound
+  module_function
+
+  class Unreachable < SocketError; end
+
+  HOSTS = %w[anthropic.com claude.ai claude.com].freeze
+  LOOPBACK = %w[127.0.0.1 localhost ::1].freeze
+  CONNECT_TIMEOUT = 3
+  REPLY_TIMEOUT = 10
+  RETRY_EVERY = 15
+  HEAD_LIMIT = 16 * 1024
+  # Notices that the other machine went away, as Upstream::Pool does for the
+  # API, rather than waiting out a reply that can't come.
+  KEEPALIVE = { TCP_KEEPIDLE: 30, TCP_KEEPINTVL: 5, TCP_KEEPCNT: 3, TCP_USER_TIMEOUT: 10_000 }.freeze
+
+  def parse(text)
+    text = text.to_s.strip
+    return if text.empty?
+
+    uri = URI(text.include?("://") ? text : "http://#{text}")
+    raise URI::InvalidURIError unless uri.scheme == "http" && !uri.hostname.to_s.empty?
+
+    uri
+  rescue URI::InvalidURIError
+    abort "claude-proxy: CLAUDE_PROXY_OUTBOUND_PROXY must be an HTTP proxy, like http://machine:8791"
+  end
+
+  URL = parse(ENV["CLAUDE_PROXY_OUTBOUND_PROXY"])
+  @lock = Mutex.new
+  @relay_lock = Mutex.new
+  @down = nil
+  @generation = 0
+
+  def on?
+    !URL.nil?
+  end
+
+  # Goes up when the outbound proxy is back, so that connections opened
+  # directly in the meantime aren't used again.
+  def generation
+    @lock.synchronize { @generation }
+  end
+
+  def address
+    "#{URL.host}:#{URL.port}"
+  end
+
+  def covers?(host)
+    host = host.to_s.downcase.chomp(".")
+    HOSTS.any? { |h| host == h || host.end_with?(".#{h}") }
+  end
+
+  # A TCP connection to the host, through the outbound proxy if it's one of
+  # Anthropic's.
+  def connect(host, port)
+    return direct(host, port) unless on? && covers?(host)
+    return direct(host, port) if FALLBACK && @lock.synchronize { @down }
+
+    begin
+      socket = through(host, port)
+    rescue SystemCallError, SocketError, IOError => e
+      down(e.message)
+      raise Unreachable, "the outbound proxy #{address} can't be used: #{e.message}" unless FALLBACK
+
+      return direct(host, port)
+    end
+    up
+    socket
+  end
+
+  def direct(host, port)
+    Socket.tcp(host, Integer(port), connect_timeout: 15)
+  end
+
+  def through(host, port)
+    socket = Socket.tcp(URL.hostname, URL.port, connect_timeout: CONNECT_TIMEOUT)
+    tune(socket)
+    socket.timeout = REPLY_TIMEOUT
+    target = "#{host.include?(":") ? "[#{host}]" : host}:#{port}"
+    login = [ URL.user, URL.password ].map { |t| URI.decode_uri_component(t.to_s) }.join(":") if URL.user
+    socket.write("CONNECT #{target} HTTP/1.1\r\nHost: #{target}\r\n#{"Proxy-Authorization: Basic #{[ login ].pack("m0")}\r\n" if login}\r\n")
+    status = head(socket).first.to_s
+    raise IOError, "it answered #{status.empty? ? "nothing" : status.strip[0, 100].inspect}" unless status.match?(%r{\AHTTP/1\.\d 2\d\d})
+
+    socket.timeout = nil
+    socket
+  rescue StandardError
+    socket&.close
+    raise
+  end
+
+  def tune(socket)
+    socket.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
+    socket.setsockopt(Socket::SOL_SOCKET, Socket::SO_KEEPALIVE, 1)
+    KEEPALIVE.each { |name, value| socket.setsockopt(Socket::IPPROTO_TCP, Socket.const_get(name), value) if Socket.const_defined?(name) }
+  end
+
+  # The lines up to the empty one that ends a request's or reply's head.
+  def head(socket)
+    lines = []
+    while (line = socket.gets("\r\n", HEAD_LIMIT)) && line != "\r\n"
+      lines << line
+      raise IOError, "head too large" if lines.sum(&:bytesize) > HEAD_LIMIT
+    end
+    lines
+  end
+
+  def down(reason)
+    @lock.synchronize do
+      next if @down
+
+      @down = { since: Time.now, reason: reason }
+      $stdout.puts "outbound proxy #{address} can't be used (#{reason[0, 200]}): #{FALLBACK ? "connecting directly until it's back" : "connections to Anthropic fail until it's back"}"
+      watch if FALLBACK
+    end
+  end
+
+  def up
+    @lock.synchronize do
+      next unless @down
+
+      @down = nil
+      @generation += 1
+      $stdout.puts "outbound proxy #{address} is back"
+    end
+  end
+
+  def watch
+    Thread.new do
+      loop do
+        sleep RETRY_EVERY
+        through(CA::HOST, 443).close
+        break up
+      rescue SystemCallError, SocketError, IOError
+        next
+      end
+    end
+  end
+
+  def health
+    return unless on?
+
+    down = @lock.synchronize { @down }
+    { proxy: address, fallback: FALLBACK, down_since: down&.dig(:since)&.utc&.iso8601, error: down&.dig(:reason) }.compact
+  end
+
+  # What sends a Claude Code process this proxy starts through the relay.
+  def env
+    return {} unless on?
+
+    port, secret = relay
+    proxy = "http://claude-proxy:#{secret}@127.0.0.1:#{port}"
+    skip = (ENV["NO_PROXY"] || ENV["no_proxy"]).to_s.split(",").map(&:strip).reject { |e| e.empty? || skips?(e) }
+    skip = (LOOPBACK | skip).join(",")
+    { "HTTPS_PROXY" => proxy, "https_proxy" => proxy, "NO_PROXY" => skip, "no_proxy" => skip }
+  end
+
+  # Whether a NO_PROXY entry would send one of HOSTS around the relay.
+  def skips?(entry)
+    domain = entry.downcase.sub(/:\d+\z/, "").sub(/\A\*?\./, "")
+    entry == "*" || HOSTS.any? { |h| domain == h || domain.end_with?(".#{h}") || h.end_with?(".#{domain}") }
+  end
+
+  # The relay's port and password, started when first needed.
+  def relay
+    @relay_lock.synchronize do
+      @relay ||= begin
+        server = TCPServer.new("127.0.0.1", 0)
+        secret = SecureRandom.hex(16)
+        Thread.new do
+          loop do
+            Thread.new(server.accept) { |client| serve(client, secret) }
+          rescue IOError, SystemCallError
+            sleep 0.1
+          end
+        end
+        [ server.addr[1], secret ]
+      end
+    end
+  end
+
+  def serve(client, secret)
+    client.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
+    line, *headers = head(client)
+    host, port = line.to_s.match(/\ACONNECT \[?([^\]\s]+?)\]?:(\d+) /)&.captures
+    return refuse(client, 405, "Only CONNECT") unless host
+
+    login = headers.filter_map { |h| h[/\Aproxy-authorization:\s*basic\s+(\S+)/i, 1] }.first
+    return refuse(client, 407, "Wrong password") unless OpenSSL.secure_compare(login.to_s.unpack1("m"), "claude-proxy:#{secret}")
+
+    begin
+      upstream = connect(host, port)
+    rescue SystemCallError, SocketError, IOError => e
+      return refuse(client, 502, e.message)
+    end
+    client.write("HTTP/1.1 200 Connection established\r\n\r\n")
+    pipe(client, upstream)
+  rescue IOError, SystemCallError
+    nil
+  ensure
+    client.close unless client.closed?
+  end
+
+  # The reason goes in the status line, where Net::HTTP's error shows it.
+  def refuse(client, status, reason)
+    client.write("HTTP/1.1 #{status} #{reason.gsub(/[^ -~]/, " ")[0, 300]}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+  end
+
+  # Copies both ways until either side is done, then closes both.
+  def pipe(a, b)
+    done = Queue.new
+    threads = [ [ a, b ], [ b, a ] ].map do |from, to|
+      Thread.new do
+        loop { to.write(from.readpartial(64 * 1024)) }
+      rescue EOFError, IOError, SystemCallError, OpenSSL::SSL::SSLError
+        nil
+      ensure
+        done << true
+      end
+    end
+    done.pop
+    [ a, b ].each { |io| io.close rescue nil }
+    threads.each { |t| t.join(2) || t.kill }
+  end
+end
 
 # config.json in the config folder: the accounts, in order, and how new
 # conversations pick one. Until it exists, the accounts come from the
@@ -301,7 +547,7 @@ module Accounts
   def env(name)
     @lock.synchronize do
       account = find(name) or raise ProxyError.new(503, "api_error", "account #{name} was removed")
-      Config.env(account)
+      Config.env(account).merge(Outbound.env)
     end
   end
 
@@ -599,6 +845,7 @@ module Accounts
         next_account: @mode == "auto" ? choose(now) : @mode,
         last_account: @active,
         last_used_at: @active_at&.utc&.iso8601,
+        outbound: Outbound.health,
         accounts: @accounts.map do |a|
           n = a["name"]
           s = state(n)
@@ -855,6 +1102,8 @@ module CLI
       claude-proxy strategy in-order        use accounts in list order, the next once one is full
       claude-proxy claude [--account NAME] [ARGS...]
                                             run Claude Code on this proxy (ARGS go to claude)
+      claude-proxy --local COMMAND...       use this device's proxy when CLAUDE_PROXY_URL
+                                            names a shared one
 
     Settings are saved in #{Config::PATH.sub(Dir.home, "~")} and a running proxy picks
     them up within a second. Environment settings (port, password, …) can go in
@@ -862,13 +1111,14 @@ module CLI
   TEXT
 
   def run(args)
+    @local = args.first == "--local"
+    args = args.drop(1) if @local
     command, *rest = args
     case command
     when nil, "serve" then return false
     when "help", "-h", "--help" then puts HELP
-    when "accounts" then accounts(rest)
-    when "use" then use(rest)
-    when "strategy" then strategy(rest)
+    when "accounts", "use", "strategy"
+      shared? ? remote(args) : public_send(command, rest)
     when "claude" then claude(rest)
     else fail!("Unknown command #{command}. `claude-proxy help` lists the commands.")
     end
@@ -877,6 +1127,95 @@ module CLI
     fail!(e.message)
   rescue Interrupt
     exit 130
+  end
+
+  def local_url
+    "http://#{client_host}:#{PORT}"
+  end
+
+  # The proxy the commands use: the one at CLAUDE_PROXY_URL, or this device's.
+  def proxy_url
+    url = ENV["CLAUDE_PROXY_URL"].to_s.strip
+    @local || url.empty? ? local_url : url.chomp("/")
+  end
+
+  # Whether that's a proxy on another machine.
+  def shared?
+    uri = URI(proxy_url)
+    fail!("CLAUDE_PROXY_URL must be a URL, like http://machine:8789") unless uri.is_a?(URI::HTTP) && uri.hostname
+    !(uri.port == PORT && (Outbound::LOOPBACK.include?(uri.hostname) || uri.hostname == client_host))
+  rescue URI::InvalidURIError
+    fail!("CLAUDE_PROXY_URL must be a URL, like http://machine:8789")
+  end
+
+  # Runs an accounts, use or strategy command on the shared proxy. What it
+  # would ask for (a token, a confirmation) is asked here.
+  def remote(args)
+    puts "On the shared proxy at #{proxy_url}:"
+    $stdout.flush # before any error, when it isn't a terminal
+    given = args.reject { |a| a.start_with?("-") }
+    input = nil
+    case args[0, 2]
+    when %w[accounts add]
+      return remote_login(given[2]) if (args & %w[--token --claude-code]).empty?
+
+      input = ask_secret("Paste the token `claude setup-token` printed (it isn't shown): ") if args.include?("--token") && given.size < 4
+    when %w[accounts token]
+      input = ask_secret("Paste the new token `claude setup-token` printed (it isn't shown): ") if given.size == 3
+    when %w[accounts remove], %w[accounts rm]
+      if given.size == 3 && (args & %w[--yes -y]).empty?
+        return puts("Kept it.") unless confirm?("Remove account #{given[2]}?")
+
+        args += [ "--yes" ]
+      end
+    end
+    puts remote!(:post, "/accounts/command", { args: args, input: input }.compact)["output"]
+  end
+
+  # A browser login on the shared proxy: the link opens anywhere, and its page
+  # shows a code to paste here.
+  def remote_login(name)
+    login = remote!(:post, "/accounts/login", { name: name })
+    path = "/accounts/login/#{login["id"]}"
+    40.times do
+      break if login["url"] || login["status"] != "waiting"
+
+      sleep 0.5
+      login = remote!(:get, path)
+    end
+    if login["status"] == "waiting"
+      fail!("Claude Code there didn't give a login link.") unless login["url"]
+      puts "Open this link, log in to the Claude account for #{login["name"]}, and paste the code it shows:", login["url"]
+      print "Code: "
+      code = $stdin.gets.to_s.strip
+      if code.empty?
+        remote!(:delete, path)
+        return puts("No code given, so nothing was added.")
+      end
+      login = remote!(:post, path, { code: code })
+      60.times do
+        break unless login["status"] == "waiting"
+
+        sleep 1
+        login = remote!(:get, path)
+      end
+    end
+    remote!(:delete, path) if login["status"] == "waiting"
+    login["status"] == "done" ? puts(login["message"]) : fail!(login["message"] || "That login didn't finish, so nothing was added.")
+  rescue Interrupt
+    request(:delete, path, base: proxy_url) if path
+    raise
+  end
+
+  def remote!(method, path, body = nil)
+    request(method, path, body, base: proxy_url) or
+      fail!("No claude-proxy answers at #{proxy_url}. `claude-proxy --local …` runs the command on this device's proxy.")
+  end
+
+  def confirm?(question)
+    fail!("Removing an account needs confirmation: run it in a terminal or pass --yes.") unless $stdin.tty?
+    print "#{question} [y/N] "
+    $stdin.gets.to_s.strip.downcase.start_with?("y")
   end
 
   def accounts(args)
@@ -904,6 +1243,7 @@ module CLI
 
     puts "Strategy: #{strategy == "in-order" ? "in-order (accounts in list order, the next once one is full)" : "most-room (the account with the most room left)"}"
     puts mode == "auto" ? "Mode: auto. New conversations go by the strategy." : "Mode: everything goes to account #{mode}. `claude-proxy use auto` undoes this."
+    puts outbound_text(live["outbound"]) if live && live["outbound"]
     puts
     width = rows.map { |r| r["name"].size }.max.to_i
     rows.each do |r|
@@ -919,6 +1259,13 @@ module CLI
     end
     puts
     puts live ? "▸ marks the account the next new conversation goes to." : "The proxy isn't running on #{client_host}:#{PORT}, so usage is unknown."
+  end
+
+  def outbound_text(outbound)
+    return "Outbound: connections to Anthropic go through #{outbound["proxy"]}." unless outbound["down_since"]
+
+    "Outbound: #{outbound["proxy"]} has been down since #{Time.parse(outbound["down_since"]).localtime.strftime("%a %H:%M")} (#{outbound["error"]}), " \
+      "so connections to Anthropic #{outbound["fallback"] ? "go direct" : "fail"} until it's back."
   end
 
   def check
@@ -975,11 +1322,7 @@ module CLI
     yes = args.delete("--yes") || args.delete("-y")
     account = account!(Config.load, args.first)
     name = account["name"]
-    unless yes
-      fail!("Removing an account needs confirmation: run it in a terminal or pass --yes.") unless $stdin.tty?
-      print "Remove account #{name} (#{Config.label(account)})? [y/N] "
-      return puts("Kept it.") unless $stdin.gets.to_s.strip.downcase.start_with?("y")
-    end
+    return puts("Kept it.") unless yes || confirm?("Remove account #{name} (#{Config.label(account)})?")
 
     Config.update do |s|
       s["accounts"].reject! { |a| a["name"] == name }
@@ -1109,7 +1452,7 @@ module CLI
   end
 
   def login_env(dir)
-    { "CLAUDE_CONFIG_DIR" => dir, "CLAUDE_CODE_OAUTH_TOKEN" => nil, "ANTHROPIC_API_KEY" => nil }
+    { "CLAUDE_CONFIG_DIR" => dir, "CLAUDE_CODE_OAUTH_TOKEN" => nil, "ANTHROPIC_API_KEY" => nil }.merge(Outbound.env)
   end
 
   def auth_status(dir)
@@ -1130,8 +1473,17 @@ module CLI
     account = nil
     account = args[1] || fail!("--account needs a name") if args.first == "--account"
     args = args.drop(2) if account
-    url = ENV["CLAUDE_PROXY_URL"].to_s.empty? ? "http://#{client_host}:#{PORT}" : ENV["CLAUDE_PROXY_URL"].chomp("/")
-    health = request(:get, "/health", base: url) or fail!("No claude-proxy is running at #{url}; start one with `claude-proxy`.")
+    url = proxy_url
+    health = request(:get, "/health", base: url, timeout: 5)
+    if health.nil? && shared?
+      fail!("The shared proxy at #{url} doesn't answer. `claude-proxy --local claude` uses this device's.") unless FALLBACK
+
+      warn "claude-proxy: the shared proxy at #{url} doesn't answer, so this session uses this device's proxy, its accounts and its address."
+      url = local_url
+      health = request(:get, "/health", base: url, timeout: 5)
+    end
+    fail!("No claude-proxy is running at #{url}; start one with `claude-proxy`.") unless health
+    fail!("The proxy at #{url} wants its password: set CLAUDE_PROXY_PASSWORD to it.") if health.keys == [ "ok" ]
     port = health["https_proxy_port"] or fail!("The proxy at #{url} predates `claude-proxy claude` going through its HTTPS proxy; restart it.")
     if account && health["accounts"] && health["accounts"].none? { |a| a["name"] == account }
       fail!("There's no account #{account}. `claude-proxy accounts` lists them.")
@@ -1143,8 +1495,9 @@ module CLI
     headers = ENV["ANTHROPIC_CUSTOM_HEADERS"].to_s.lines.map(&:strip).reject { |h| h.empty? || h =~ /\A(x-api-key|x-claude-account)\s*:/i }
     # The proxy's own address is reached directly: /proxy's calls to it are
     # plain HTTP, which the HTTPS proxy, taking only CONNECT, would refuse.
+    # So is this device, which a proxy on another machine can't reach.
     no_proxy = (ENV["NO_PROXY"] || ENV["no_proxy"]).to_s.split(",").map(&:strip).reject { |h| h.empty? || bypasses?(h) }
-    no_proxy = ([URI(url).hostname] | no_proxy).join(",")
+    no_proxy = ([URI(url).hostname] | Outbound::LOOPBACK | no_proxy).join(",")
     env = { "HTTPS_PROXY" => proxy, "https_proxy" => proxy, "NO_PROXY" => no_proxy, "no_proxy" => no_proxy,
             "NODE_EXTRA_CA_CERTS" => ca_file(url), "CLAUDE_PROXY_URL" => url,
             "ANTHROPIC_CUSTOM_HEADERS" => headers.join("\n"), "ANTHROPIC_BASE_URL" => nil, "ANTHROPIC_API_KEY" => nil, "ANTHROPIC_AUTH_TOKEN" => nil }
@@ -1194,8 +1547,13 @@ module CLI
     %w[0.0.0.0 ::].include?(HOST) ? "127.0.0.1" : HOST
   end
 
+  # What a proxy that isn't there looks like. Tailscale on a machine that's up
+  # takes the connection and drops it when no proxy runs behind it.
+  ABSENT = [ Errno::ECONNREFUSED, Errno::ECONNRESET, Errno::EHOSTUNREACH, Errno::ENETUNREACH, Errno::ETIMEDOUT, Errno::EPIPE,
+             EOFError, SocketError, Net::OpenTimeout ].freeze
+
   # The running proxy's answer, or nil when none is running.
-  def request(method, path, body = nil, base: "http://#{client_host}:#{PORT}")
+  def request(method, path, body = nil, base: local_url, timeout: nil)
     require "net/http"
     headers = { "content-type" => "application/json" }
     headers["x-api-key"] = PASSWORD unless PASSWORD.empty?
@@ -1203,12 +1561,22 @@ module CLI
     http = Net::HTTP.new(uri.hostname, uri.port)
     http.use_ssl = uri.scheme == "https"
     http.open_timeout = 2
-    res = method == :post ? http.post(path, JSON.generate(body), headers) : http.get(path, headers)
+    http.read_timeout = timeout if timeout
+    http.max_retries = 0
+    res = case method
+    when :post then http.post(path, JSON.generate(body), headers)
+    when :delete then http.delete(path, headers)
+    else http.get(path, headers)
+    end
     data = JSON.parse(res.body)
     fail!("The proxy on #{uri.host}:#{uri.port} said: #{data.dig("error", "message")}") unless res.is_a?(Net::HTTPSuccess)
     data
-  rescue Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Net::OpenTimeout
+  rescue *ABSENT
     nil
+  rescue Net::ReadTimeout
+    raise unless timeout
+  rescue JSON::ParserError
+    fail!("What answers at #{base} isn't claude-proxy.")
   end
 
   def fail!(message)
@@ -1232,7 +1600,8 @@ end
 # its own calls to the API, and its Claude Code processes', back to itself.
 %w[HTTPS_PROXY https_proxy].each do |key|
   uri = URI(ENV[key].to_s) rescue next
-  next unless uri.port == TUNNEL_PORT && (%w[127.0.0.1 localhost ::1 [::1] 0.0.0.0].include?(uri.host) || uri.host == HOST)
+  shared = URI(ENV["CLAUDE_PROXY_URL"].to_s).host rescue nil
+  next unless uri.port == TUNNEL_PORT && (%w[127.0.0.1 localhost ::1 [::1] 0.0.0.0].include?(uri.host) || [ HOST, shared ].include?(uri.host))
 
   ENV.delete(key)
   ENV.delete("NODE_EXTRA_CA_CERTS")
@@ -1983,9 +2352,13 @@ module Upstream
     @lock = Mutex.new
 
     class Connection < Net::HTTP
+      # The Outbound.generation it's from.
+      attr_reader :generation
+
       private
 
       def connect
+        @generation = Outbound.generation
         super
         io = @socket.io.to_io
         io.setsockopt(Socket::SOL_SOCKET, Socket::SO_KEEPALIVE, true)
@@ -2004,9 +2377,12 @@ module Upstream
       http ? [ http, true ] : [ connect, false ]
     end
 
+    # Through Outbound's relay when there's an outbound proxy.
     def connect
-      Connection.start(API.host, API.port, use_ssl: true, open_timeout: 15, read_timeout: TURN_TIMEOUT, write_timeout: STALLED,
-                                           keep_alive_timeout: IDLE)
+      port, secret = Outbound.relay if Outbound.on?
+      via = port ? [ "127.0.0.1", port, "claude-proxy", secret ] : []
+      Connection.start(API.host, API.port, *via, use_ssl: true, open_timeout: 15, read_timeout: TURN_TIMEOUT, write_timeout: STALLED,
+                                                 keep_alive_timeout: IDLE)
     end
 
     def give(http, keep = IDLE)
@@ -2014,11 +2390,13 @@ module Upstream
       drop(http) unless kept
     end
 
-    # Closes the ones that sat idle too long. Net::HTTP checks only those that
-    # carried a call, not the ones warm opened.
+    # Closes the ones that sat idle too long, and those opened before the
+    # outbound proxy came back. Net::HTTP checks only those that carried a
+    # call, not the ones warm opened.
     def sweep
+      generation = Outbound.generation
       old = @lock.synchronize do
-        stale, @idle = @idle.partition { |_, till| now > till }
+        stale, @idle = @idle.partition { |http, till| now > till || http.generation != generation }
         stale
       end
       old.each { |http, _| drop(http) }
@@ -2139,12 +2517,12 @@ module Tunnel
       intercept(client, user.to_s.empty? || user == "auto" ? nil : unescape(user))
     else
       begin
-        upstream = Socket.tcp(host, Integer(port), connect_timeout: 15)
+        upstream = Outbound.connect(host, port)
       rescue SystemCallError, SocketError => e
         return refuse(client, 502, "Couldn't reach #{target}: #{e.message}")
       end
       client.write("HTTP/1.1 200 Connection established\r\n\r\n")
-      pipe(client, upstream)
+      Outbound.pipe(client, upstream)
     end
   rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
     nil
@@ -2209,7 +2587,7 @@ module Tunnel
     upgrade = headers["connection"].to_s.downcase.include?("upgrade")
     raw = raw.reject { |l| (name = l[/\A[^:]+/].to_s.strip.downcase) == "x-claude-account" || name == "proxy-authorization" || (!upgrade && HOP.include?(name)) }
     raw << "connection: close" unless upgrade
-    tcp = Socket.tcp(CA::HOST, 443, connect_timeout: 15)
+    tcp = Outbound.connect(CA::HOST, 443)
     context = OpenSSL::SSL::SSLContext.new
     context.set_params(verify_mode: OpenSSL::SSL::VERIFY_PEER)
     context.alpn_protocols = [ "http/1.1" ]
@@ -2220,26 +2598,9 @@ module Tunnel
     api.connect
     api.post_connection_check(CA::HOST)
     api.write("#{line}\r\n#{raw.map { |l| "#{l}\r\n" }.join}\r\n")
-    pipe(ssl, api)
+    Outbound.pipe(ssl, api)
   rescue SystemCallError, SocketError, OpenSSL::SSL::SSLError => e
     refuse(ssl, 502, "Couldn't reach #{CA::HOST}: #{e.message}")
-  end
-
-  # Copies both ways until either side is done, then closes both.
-  def pipe(a, b)
-    done = Queue.new
-    threads = [ [ a, b ], [ b, a ] ].map do |from, to|
-      Thread.new do
-        loop { to.write(from.readpartial(64 * 1024)) }
-      rescue EOFError, IOError, SystemCallError, OpenSSL::SSL::SSLError
-        nil
-      ensure
-        done << true
-      end
-    end
-    done.pop
-    [ a, b ].each { |io| io.close rescue nil }
-    threads.each { |t| t.join(2) || t.kill }
   end
 
   # The request line, the headers by lowercase name, and the header lines.
@@ -2465,7 +2826,8 @@ module ClaudeProxy
       raise ProxyError.new(400, "invalid_request_error", "A browser login goes through POST /accounts/login")
     end
 
-    out, status = Open3.capture2e(RbConfig.ruby, SELF, *args, stdin_data: body["input"].to_s, chdir: Dir.home)
+    # Here, even if this device's own commands go to a shared proxy.
+    out, status = Open3.capture2e({ "CLAUDE_PROXY_URL" => "" }, RbConfig.ruby, SELF, *args, stdin_data: body["input"].to_s, chdir: Dir.home)
     raise ProxyError.new(400, "invalid_request_error", out.strip) unless status.success?
 
     Accounts.reload
@@ -2883,6 +3245,7 @@ at_exit { closing&.join; Logins.stop_all; Sessions.close_all }
 Thread.new { loop { sleep 30; Sessions.sweep } }
 puts "Claude proxy on http://#{HOST}:#{PORT}"
 puts Accounts.summary
+puts "Connections to Anthropic go through #{Outbound.address}, #{FALLBACK ? "or direct" : "and fail"} while it's down" if Outbound.on?
 Tunnel.start
 Rackup::Handler.get("puma").run(ClaudeProxy, Host: HOST, Port: PORT, Threads: "0:#{THREADS}", Silent: true, http_content_length_limit: MAX_BODY,
                                 force_shutdown_after: 5) do |launcher|

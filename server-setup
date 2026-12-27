@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# Sets up a Linux machine for claude-proxy on your other devices, which reach
+# it over Tailscale only. Run it on that machine, as yourself (it uses sudo):
+#
+#   ./server-setup route     your devices run their own proxy, and its
+#                            connections to Anthropic leave from this machine
+#   ./server-setup shared    this machine runs the one proxy they all use
+#   ./server-setup remove    undo either (keeps Tailscale, accounts, settings)
+#
+# or without a clone:
+#
+#   curl -fsSL https://raw.githubusercontent.com/destroyer796/claude-proxy/main/server-setup | bash -s route
+#
+# Running it again is safe. README.md says what to set on the other devices.
+set -euo pipefail
+
+INSTALL_URL="https://raw.githubusercontent.com/destroyer796/claude-proxy/main/install"
+ROUTE_PORT=8791
+ROUTE_DIR=/etc/claude-proxy-route
+ROUTE_UNIT=/etc/systemd/system/claude-proxy-route.service
+PROXY_UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/claude-proxy.service"
+PROXY_UNIT_MARK="shared with your devices over Tailscale"
+SETTINGS="${CLAUDE_PROXY_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-proxy}/.env"
+
+die() { printf 'server-setup: %s\n' "$*" >&2; exit 1; }
+step() { printf '\n== %s\n' "$*"; }
+has() { command -v "$1" > /dev/null 2>&1; }
+
+check_machine() {
+  [ "$(uname -s)" = Linux ] || die "this needs Linux."
+  has systemctl && [ -d /run/systemd/system ] || die "this needs systemd."
+  has curl || die "curl is needed."
+  [ "$(id -u)" = 0 ] || has sudo || die "sudo is needed."
+}
+
+as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
+
+ensure_tailscale() {
+  step "Tailscale"
+  if ! has tailscale; then
+    echo "Installing it with Tailscale's own script (https://tailscale.com/install.sh)."
+    curl -fsSL https://tailscale.com/install.sh | sh
+  fi
+  if ! tailscale status > /dev/null 2>&1; then
+    echo "Open the link below to add this machine to your tailnet."
+    as_root tailscale up
+  fi
+  echo "This machine is $(machine_name)."
+}
+
+# The machine's name on the tailnet; its own entry comes before its peers'.
+machine_name() {
+  local name
+  name="$(tailscale status --json | sed -n 's/^ *"DNSName": *"\([^"]*\)\.".*/\1/p' | head -n 1)"
+  [ -n "$name" ] || name="$(tailscale ip -4 | head -n 1)"
+  printf '%s' "$name"
+}
+
+# Lets the tailnet reach a port that listens on this machine only.
+share() { as_root tailscale serve --bg --tcp="$1" "tcp://localhost:$1" > /dev/null; }
+unshare_port() { if has tailscale; then as_root tailscale serve --tcp="$1" off > /dev/null 2>&1 || true; fi; }
+
+install_tinyproxy() {
+  has tinyproxy && return
+  if has apt-get; then
+    as_root apt-get update -qq
+    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tinyproxy-bin
+  elif has dnf; then
+    as_root dnf install -y -q tinyproxy
+  elif has pacman; then
+    as_root pacman -S --noconfirm --needed tinyproxy
+  elif has zypper; then
+    as_root zypper --non-interactive install tinyproxy
+  else
+    die "install tinyproxy, then run this again."
+  fi
+}
+
+# Only this machine and your tailnet reach it, and it only connects to
+# Anthropic (the names in Outbound::HOSTS), on port 443.
+write_route_config() {
+  as_root mkdir -p "$ROUTE_DIR"
+  as_root tee "$ROUTE_DIR/hosts" > /dev/null <<'EOF'
+^([a-z0-9-]+\.)*anthropic\.com$
+^([a-z0-9-]+\.)*claude\.ai$
+^([a-z0-9-]+\.)*claude\.com$
+EOF
+  as_root tee "$ROUTE_DIR/tinyproxy.conf" > /dev/null <<EOF
+Port $ROUTE_PORT
+Listen 127.0.0.1
+Allow 127.0.0.1
+Timeout 1800
+MaxClients 200
+LogLevel Warning
+DisableViaHeader Yes
+ConnectPort 443
+Filter "$ROUTE_DIR/hosts"
+FilterExtended On
+FilterDefaultDeny Yes
+EOF
+}
+
+write_route_unit() {
+  as_root tee "$ROUTE_UNIT" > /dev/null <<EOF
+[Unit]
+Description=Route to Anthropic for claude-proxy on other devices
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=$(command -v tinyproxy) -d -c $ROUTE_DIR/tinyproxy.conf
+DynamicUser=yes
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# The address Anthropic sees, through the route.
+route_address() {
+  curl -fsS --retry 5 --retry-connrefused --retry-delay 1 --max-time 20 -x "http://127.0.0.1:$ROUTE_PORT" \
+    https://api.anthropic.com/cdn-cgi/trace | sed -n 's/^ip=//p'
+}
+
+setup_route() {
+  ensure_tailscale
+  step "The route (tinyproxy)"
+  install_tinyproxy
+  write_route_config
+  write_route_unit
+  as_root systemctl daemon-reload
+  as_root systemctl enable --quiet claude-proxy-route.service
+  as_root systemctl restart claude-proxy-route.service
+  local address
+  address="$(route_address)" || die "the route doesn't work; see: journalctl -u claude-proxy-route"
+  share "$ROUTE_PORT"
+  cat <<EOF
+
+Done. Anthropic sees $address for calls that go through this machine.
+
+On each device that runs claude-proxy, add this line to ~/.config/claude-proxy/.env
+and restart its proxy:
+
+  CLAUDE_PROXY_OUTBOUND_PROXY=http://$(machine_name):$ROUTE_PORT
+EOF
+}
+
+# A value from the settings file, without its quotes.
+setting() { if [ -f "$SETTINGS" ]; then sed -n "s/^ *\(export *\)\{0,1\}$1 *= *//p" "$SETTINGS" | head -n 1 | tr -d "\"'"; fi; }
+
+ensure_password() {
+  [ -z "$(setting CLAUDE_PROXY_PASSWORD)" ] || return 0
+  mkdir -p "$(dirname "$SETTINGS")"
+  chmod 700 "$(dirname "$SETTINGS")"
+  touch "$SETTINGS"
+  chmod 600 "$SETTINGS"
+  if [ -s "$SETTINGS" ] && [ -n "$(tail -c 1 "$SETTINGS")" ]; then echo >> "$SETTINGS"; fi
+  echo "CLAUDE_PROXY_PASSWORD=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')" >> "$SETTINGS"
+}
+
+write_proxy_unit() {
+  mkdir -p "$(dirname "$PROXY_UNIT")"
+  if [ -f "$PROXY_UNIT" ] && ! grep -q "$PROXY_UNIT_MARK" "$PROXY_UNIT"; then
+    cp "$PROXY_UNIT" "$PROXY_UNIT.before-shared"
+    echo "Kept your own claude-proxy.service as $PROXY_UNIT.before-shared."
+  fi
+  # The PATH of this shell, where ruby and claude were found.
+  cat > "$PROXY_UNIT" <<EOF
+[Unit]
+Description=claude-proxy, $PROXY_UNIT_MARK
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/claude-proxy
+WorkingDirectory=%h
+Environment="PATH=${PATH//%/%%}"
+KillSignal=SIGINT
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
+setup_shared() {
+  [ "$(id -u)" != 0 ] || die "run this as the user the proxy should run as, not root."
+  has claude || die "install Claude Code and log in first (https://claude.com/claude-code), then run this again."
+  local port tunnel here
+  port="$(setting CLAUDE_PROXY_LISTEN_PORT)"; port="${port:-8789}"
+  tunnel="$(setting CLAUDE_PROXY_TUNNEL_PORT)"; tunnel="${tunnel:-$((port + 1))}"
+  ensure_tailscale
+
+  step "claude-proxy"
+  here="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2> /dev/null && pwd || true)"
+  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "$here/claude-proxy" ] && [ -f "$here/install" ]; then
+    "$here/install" > /dev/null
+  else
+    curl -fsSL "$INSTALL_URL" | bash > /dev/null
+  fi
+  ensure_password
+  write_proxy_unit
+  # Keeps it running while you're logged out, and starts it at boot.
+  as_root loginctl enable-linger "$(id -un)"
+  systemctl --user daemon-reload
+  systemctl --user enable --quiet claude-proxy.service
+  systemctl --user restart claude-proxy.service
+  curl -fsS --retry 30 --retry-connrefused --retry-delay 1 --max-time 60 -o /dev/null "http://127.0.0.1:$port/health" ||
+    die "the proxy didn't start; see: journalctl --user -u claude-proxy"
+  share "$port"
+  share "$tunnel"
+
+  cat <<EOF
+
+Done. The proxy uses Claude Code's login on this machine. Add your other
+accounts with \`claude-proxy accounts add\`, here or from any device below.
+
+On each device, install Claude Code and claude-proxy, and add these lines to
+~/.config/claude-proxy/.env. Then start Claude Code with \`claude-proxy claude\`.
+Anyone on your tailnet with the password can use and change your accounts.
+
+  CLAUDE_PROXY_URL=http://$(machine_name):$port
+  CLAUDE_PROXY_PASSWORD=$(setting CLAUDE_PROXY_PASSWORD)
+EOF
+}
+
+remove() {
+  if [ -f "$ROUTE_UNIT" ]; then
+    unshare_port "$ROUTE_PORT"
+    as_root systemctl disable --quiet --now claude-proxy-route.service || true
+    as_root rm -f "$ROUTE_UNIT"
+    as_root rm -rf "$ROUTE_DIR"
+    as_root systemctl daemon-reload
+    echo "Removed the route. tinyproxy is still installed."
+  fi
+  if [ -f "$PROXY_UNIT" ] && grep -q "$PROXY_UNIT_MARK" "$PROXY_UNIT"; then
+    local port tunnel
+    port="$(setting CLAUDE_PROXY_LISTEN_PORT)"; port="${port:-8789}"
+    tunnel="$(setting CLAUDE_PROXY_TUNNEL_PORT)"; tunnel="${tunnel:-$((port + 1))}"
+    unshare_port "$port"
+    unshare_port "$tunnel"
+    systemctl --user disable --quiet --now claude-proxy.service || true
+    rm -f "$PROXY_UNIT"
+    systemctl --user daemon-reload
+    echo "Stopped the shared proxy. \`install --uninstall\` removes its commands."
+  fi
+}
+
+main() {
+  case "${1:-}" in
+    route) check_machine; setup_route ;;
+    shared) check_machine; setup_shared ;;
+    remove) check_machine; remove ;;
+    *) die "say which: server-setup route, shared or remove (README.md explains them)." ;;
+  esac
+}
+
+# Read whole before it runs, so nothing it starts can eat the rest of a piped
+# script.
+main "$@"
