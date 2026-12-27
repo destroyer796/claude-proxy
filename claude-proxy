@@ -1934,8 +1934,8 @@ module Upstream
           res.read_body { |chunk| queue << chunk }
         end
       rescue *Pool::GONE
-        # A kept-alive connection the API closed as the call went out: it
-        # never saw the call, so send it again on a new one.
+        # A kept-alive connection the API closed as the call went out, or
+        # that had died unnoticed: send the call again on a new one.
         raise if answered || !reused
 
         Pool.drop(http)
@@ -1959,22 +1959,45 @@ module Upstream
 
   # Connections to the API kept open between calls, so a call doesn't wait
   # for a new TCP and TLS handshake (about 70 ms). The last one used goes out
-  # first. Net::HTTP opens a new one itself when the API has closed it or it
-  # sat idle for IDLE seconds (the API keeps idle ones open for longer), so a
-  # prompt typed a few minutes after the last reply still finds one open.
+  # first, so calls made at once (as when Claude Code starts) reach ones that
+  # sat idle for longer. Those can have died without a word, when something on
+  # the way (NAT, a VPN, the API's edge) forgot them, and a call sent on one
+  # would hang. So none is used after IDLE seconds, or UNUSED if it never
+  # carried a call (the API drops those after 15), the system checks on idle ones,
+  # and one that takes nothing for STALLED seconds is given up.
   module Pool
     module_function
 
     KEEP = 8
     IDLE = 300
-    GONE = [ EOFError, IOError, Errno::ECONNRESET, Errno::EPIPE, Errno::ECONNABORTED, OpenSSL::SSL::SSLError ].freeze
+    UNUSED = 10
+    STALLED = 10
+    GONE = [ EOFError, IOError, Errno::ECONNRESET, Errno::EPIPE, Errno::ECONNABORTED, Errno::ETIMEDOUT, Net::WriteTimeout, OpenSSL::SSL::SSLError ].freeze
+    # Has the system probe the connection when it's idle, and end it when what
+    # was sent goes unacknowledged for STALLED seconds. Waiting on the API to
+    # think isn't affected: it still acknowledges the probes.
+    OPTIONS = { TCP_KEEPIDLE: 30, TCP_KEEPINTVL: 5, TCP_KEEPCNT: 3, TCP_USER_TIMEOUT: STALLED * 1000 }
+              .filter_map { |name, value| [ Socket.const_get(name), value ] if Socket.const_defined?(name) }.freeze
+    # [connection, when it's too old to use], the last one used at the end.
     @idle = []
     @lock = Mutex.new
 
-    # A connection, and whether it carried a call before.
+    class Connection < Net::HTTP
+      private
+
+      def connect
+        super
+        io = @socket.io.to_io
+        io.setsockopt(Socket::SOL_SOCKET, Socket::SO_KEEPALIVE, true)
+        OPTIONS.each { |option, value| io.setsockopt(Socket::IPPROTO_TCP, option, value) }
+      end
+    end
+
+    # A connection, and whether it was open already.
     def take
+      sweep
       http = @lock.synchronize do
-        while (h = @idle.pop)
+        while (h, = @idle.pop)
           break h if h.started? # not one a caller that went away closed
         end
       end
@@ -1982,13 +2005,27 @@ module Upstream
     end
 
     def connect
-      Net::HTTP.start(API.host, API.port, use_ssl: true, open_timeout: 15, read_timeout: TURN_TIMEOUT, write_timeout: 120,
-                                          keep_alive_timeout: IDLE)
+      Connection.start(API.host, API.port, use_ssl: true, open_timeout: 15, read_timeout: TURN_TIMEOUT, write_timeout: STALLED,
+                                           keep_alive_timeout: IDLE)
     end
 
-    def give(http)
-      kept = @lock.synchronize { @idle.size < KEEP && @idle.push(http) }
+    def give(http, keep = IDLE)
+      kept = @lock.synchronize { @idle.size < KEEP && @idle.push([ http, now + keep ]) }
       drop(http) unless kept
+    end
+
+    # Closes the ones that sat idle too long. Net::HTTP checks only those that
+    # carried a call, not the ones warm opened.
+    def sweep
+      old = @lock.synchronize do
+        stale, @idle = @idle.partition { |_, till| now > till }
+        stale
+      end
+      old.each { |http, _| drop(http) }
+    end
+
+    def now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
     def drop(http)
@@ -1999,10 +2036,11 @@ module Upstream
 
     # Opens one ahead of a call, when none is open.
     def warm
+      sweep
       return unless @lock.synchronize { @idle.empty? }
 
       Thread.new do
-        give(connect)
+        give(connect, UNUSED)
       rescue StandardError
         nil
       end
